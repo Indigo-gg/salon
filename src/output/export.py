@@ -14,19 +14,23 @@ _ROLE_COLORS = {
     "moderator": "#e5a937",   # gold
     "participant": "#4eb8ba", # cyan
     "scribe": "#7bb56c",      # green
+    "strategist": "#b07cd8",  # purple
     "system": "#a2a2b5",      # muted
     "human": "#c95a66",       # red
 }
 
 _SPEECH_TYPE_LABELS = {
-    "Extend": "延伸",
+    "Thesis": "立论",
     "Dissent": "反驳",
+    "Extend": "延伸",
     "New_Angle": "新角度",
-    "Clarify": "澄清",
+    "Concede": "让步",
     "Ask": "提问",
     "Pass": "跳过",
     "system_notice": "通知",
     "question": "提问",
+    # 向后兼容旧数据
+    "Clarify": "澄清",
 }
 
 

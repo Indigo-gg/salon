@@ -20,6 +20,7 @@ from src.llm.prompts import build_speak_prompt
 from src.models import AnchorCoverageCheck
 
 if TYPE_CHECKING:
+    from src.core.agenda_graph import AgendaGraph, NodeStatus
     from src.llm.client import LLMClient
 
 logger = logging.getLogger(__name__)
@@ -97,6 +98,81 @@ class StrategyOutput(BaseModel):
     anchor_coverage: AnchorCoverageCheck | None = Field(
         default=None,
         description="上一轮锚定问题的回应评估（供代码交叉验证）"
+    )
+
+
+# ---------------------------------------------------------------------------
+# V2 输出模型（议程图驱动）
+# ---------------------------------------------------------------------------
+
+
+class AgendaUpdate(BaseModel):
+    """议程图更新操作。"""
+    action: str = Field(
+        description="操作类型",
+        json_schema_extra={"enum": ["add", "merge", "park", "unpark"]},
+    )
+    node_id: str = Field(description="目标节点 ID")
+    question: str | None = Field(default=None, description="新问题文本（add 时必填）")
+    merge_into: str | None = Field(default=None, description="合并目标节点 ID（merge 时必填）")
+    reason: str = Field(default="", description="操作原因")
+
+
+class StrategyOutputV2(BaseModel):
+    """战略家 V2 输出——议程图驱动，替代 cot_template。
+
+    与 V1 的区别：
+    - current_question 替代 anchor_question（更具体，参与者只需回应这个问题）
+    - discussion_intent 指导讨论的大方向
+    - thinking_hints 替代 cot_template（条件性注入，非强制）
+    - agenda_updates 操作议程图（受 SessionController 审批）
+    - 移除 cot_template（参与者自主决定思考方式）
+    """
+
+    current_question: str = Field(
+        description="当前要讨论的具体问题。必须是可回答的、有争议空间的。"
+    )
+
+    discussion_intent: str = Field(
+        description="这个问题的讨论目的",
+        json_schema_extra={"enum": [
+            "explore",      # 探索：还没有明确方向，需要多方发散
+            "contend",      # 交锋：需要正反两方的碰撞
+            "deepen",       # 深化：已有初步共识，需要追问深层原因
+            "establish",    # 立论：需要参与者建立明确的立场和论证
+            "synthesize",   # 综合：需要整合多方观点
+        ]},
+    )
+
+    thinking_hints: list[str] = Field(
+        default_factory=list,
+        description="条件性思考提示，以角色内心声音的形式注入。仅在检测到问题时填写。"
+        "例如：'你可能注意到自己最近三次发言都在用同一种论证方式'。留空表示不需要提示。"
+    )
+
+    agenda_updates: list[AgendaUpdate] = Field(
+        default_factory=list,
+        description="对议程图的更新操作。add=添加新问题节点，park=搁置，merge=合并，unpark=取消搁置。"
+    )
+
+    moderator_notice: str | None = Field(
+        default=None,
+        description="战略家决定的场控通知（主持人只做传递）"
+    )
+
+    grounding_needed: bool = Field(
+        default=False,
+        description="建议：当前讨论是否需要用具体场景来推进"
+    )
+
+    preferred_agents: list[str] = Field(
+        default_factory=list,
+        description="建议：本轮最适合发言的参与者 agent ID"
+    )
+
+    anchor_coverage: AnchorCoverageCheck | None = Field(
+        default=None,
+        description="上一轮问题的回应评估（供代码交叉验证）"
     )
 
 
@@ -264,6 +340,7 @@ class TopicStrategist(BaseAgent):
         last_anchor_question: str = "",
         last_anchor_coverage: AnchorCoverageCheck | None = None,
         language: str = "zh",
+        previous_dimension_summary: str = "",
     ) -> StrategyOutput | None:
         """每轮战略决策——对照路线图检查进度，决定下一步。
 
@@ -332,6 +409,16 @@ class TopicStrategist(BaseAgent):
         # 获取当前维度信息（由代码状态机决定，注入 prompt）
         current_dim = self._get_current_dimension_info()
 
+        # 上一维度讨论总结（维度切换过渡用）
+        prev_dim_text = ""
+        if previous_dimension_summary:
+            prev_dim_text = f"""
+=== 上一维度讨论总结 ===
+{previous_dimension_summary}
+
+请从上一维度的讨论立场出发，思考当前维度的问题。在锚定问题和 CoT 模板中
+体现两个维度之间的自然关联，让讨论像呼吸一样过渡而非硬切。"""
+
         action = f"""你是本次讨论的议题战略家。你的职责是为当前讨论维度生成引导性内容。
 
 === 讨论路线图（开局锁定，不可修改）===
@@ -339,6 +426,7 @@ class TopicStrategist(BaseAgent):
 
 === 当前维度（由代码状态机决定，不可修改）===
 {current_dim}
+{prev_dim_text}
 
 === 记录员本轮分析 ===
 {round_analysis_text}
@@ -466,6 +554,10 @@ CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
         # 默认返回第一个
         return self._roadmap.mandatory_dimensions[0] if self._roadmap.mandatory_dimensions else None
 
+    def set_current_dimension(self, dim_id: str) -> None:
+        """设置当前维度 ID（由 salon.py 从 SessionController 注入）。"""
+        self._last_dimension_id = dim_id
+
     def _get_current_dimension_info(self) -> str:
         """获取当前维度的格式化信息（注入 prompt）。
 
@@ -474,9 +566,12 @@ CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
         """
         if not self._roadmap:
             return "（路线图未初始化）"
-        # 优先使用 SessionController 的当前维度（如果有外部注入）
-        # 否则默认使用路线图第一个维度
-        dim = self._roadmap.mandatory_dimensions[0] if self._roadmap.mandatory_dimensions else None
+        # 优先使用外部注入的维度 ID
+        dim = None
+        if self._last_dimension_id:
+            dim = self.get_dimension_by_id(self._last_dimension_id)
+        if not dim and self._roadmap.mandatory_dimensions:
+            dim = self._roadmap.mandatory_dimensions[0]
         if not dim:
             return "（无维度信息）"
         return (
@@ -494,6 +589,179 @@ CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
             if dim.id == dim_id:
                 return dim
         return None
+
+    # ------------------------------------------------------------------
+    # V2 战略决策（议程图驱动）
+    # ------------------------------------------------------------------
+
+    def decide_strategy_v2(
+        self,
+        context: DiscussionContext,
+        llm: LLMClient,
+        round_analysis_text: str,
+        round_num: int,
+        total_rounds: int,
+        agenda_graph: 'AgendaGraph',
+        last_anchor_question: str = "",
+        last_anchor_coverage: AnchorCoverageCheck | None = None,
+        language: str = "zh",
+        previous_dimension_summary: str = "",
+    ) -> StrategyOutputV2 | None:
+        """V2 战略决策——议程图驱动，替代 cot_template。
+
+        与 V1 的区别：
+        - 输入：AgendaGraph 状态（而非 DimensionState）
+        - 输出：StrategyOutputV2（current_question + discussion_intent + thinking_hints）
+        - 不再生成 cot_template（参与者自主决定思考方式）
+        - 支持 agenda_updates（增删/搁置节点）
+
+        Args:
+            context: 战略家的讨论上下文
+            llm: LLM 客户端
+            round_analysis_text: 记录员本轮分析的格式化文本
+            round_num: 当前轮次
+            total_rounds: 总轮次
+            agenda_graph: 议程图实例
+            last_anchor_question: 上一轮的问题
+            last_anchor_coverage: 上一轮问题的回应检查
+            language: 语言
+            previous_dimension_summary: 上一维度讨论总结
+
+        Returns:
+            StrategyOutputV2 或 None（解析失败时）
+        """
+        rounds_left = total_rounds - round_num
+
+        # 从议程图获取当前状态
+        current_node = agenda_graph.get_current_node()
+        current_question = current_node.question if current_node else "（无当前问题）"
+        current_status = agenda_graph.get_status_summary()
+
+        # 节奏阶段判断
+        progress = round_num / total_rounds
+        if progress <= 0.3:
+            phase_hint = "讨论前段。可以深入探索当前问题，让角色充分亮明立场。"
+        elif progress <= 0.7:
+            phase_hint = "讨论中段。核心探索期，如果当前问题已被充分回应，可以考虑推进。"
+        else:
+            phase_hint = "讨论后段。剩余轮次有限，优先覆盖未讨论的问题。"
+
+        # 覆盖质量
+        coverage_text = ""
+        if last_anchor_coverage:
+            quality_map = {
+                "deep": "深入回应", "surface": "表面回应",
+                "token": "敷衍", "ignored": "完全没回应", "unknown": "未知",
+            }
+            coverage_text = f"""
+=== 上一轮问题回应检查 ===
+问题：{last_anchor_question}
+回应质量：{quality_map.get(last_anchor_coverage.quality, last_anchor_coverage.quality)}
+谁回应了：{', '.join(last_anchor_coverage.who_addressed) if last_anchor_coverage.who_addressed else '无人'}
+需要升级：{"是" if last_anchor_coverage.needs_escalation else "否"}"""
+
+        # 上一维度总结
+        prev_dim_text = ""
+        if previous_dimension_summary:
+            prev_dim_text = f"\n\n=== 上一问题讨论总结 ===\n{previous_dimension_summary}"
+
+        # 议程图节点列表
+        node_list = []
+        for stage in agenda_graph.stages:
+            node_list.append(f"\n【{stage.label}】{stage.core_question}")
+            for nid in stage.nodes:
+                node = agenda_graph.nodes.get(nid)
+                if node:
+                    marker = "→ " if node.status == NodeStatus.ACTIVE else "  "
+                    node_list.append(f"{marker}[{node.status.value}] {node.question}")
+
+        action = f"""你是本次讨论的议题战略家。你的职责是维护议程图并为当前问题生成引导性内容。
+
+=== 议程图状态 ===
+{current_status}
+{''.join(node_list)}
+
+=== 当前问题（由代码状态机决定）===
+{current_question}
+{prev_dim_text}
+
+=== 记录员本轮分析 ===
+{round_analysis_text}
+{coverage_text}
+
+=== 当前状态 ===
+轮次：{round_num} / {total_rounds}（剩余 {rounds_left} 轮）
+
+=== 节奏提示 ===
+{phase_hint}
+
+## 重要：你不需要决定
+- ❌ 是否切换问题（代码已决定）
+- ❌ 当前是哪个问题（代码已告诉你）
+- ❌ 讨论阶段（代码已决定）
+
+你需要做：
+
+1. **生成当前问题**（current_question）：
+   - 必须是具体的、可回答的、有争议空间的
+   - 不要问"你怎么看"——要问"凭什么"、"代价是什么"
+   - 如果上一轮问题被忽略或敷衍，换一种更尖锐的提问方式
+
+2. **确定讨论意图**（discussion_intent）：
+   - explore：问题还没有明确方向，需要多方发散
+   - contend：需要正反两方的碰撞
+   - deepen：已有初步共识，需要追问深层原因
+   - establish：需要参与者建立明确的立场和论证
+   - synthesize：需要整合多方观点
+
+3. **条件性思考提示**（thinking_hints）：
+   - 仅在检测到问题时填写，留空表示不需要提示
+   - 例如："你可能注意到自己最近三次发言都在用同一种论证方式"
+   - 例如："讨论可能飘得太高了，也许一个具体的例子会更有说服力"
+   - 不要填写通用的指导——只填写针对当前讨论状态的具体提示
+
+4. **议程图更新**（agenda_updates）：
+   - add：如果讨论中涌现出新的值得深入的问题，添加新节点
+   - park：如果某个问题不再值得讨论，搁置它（不允许搁置当前活跃节点）
+   - merge：如果两个问题本质上是同一个，合并它们
+   - 不要每次都想更新——大多数时候不需要
+
+5. **其他**：
+   - moderator_notice：场控通知（留空则不发）
+   - grounding_needed：讨论是否需要具体化
+   - preferred_agents：1-2 个最适合的参与者
+   - anchor_coverage：评估上一轮问题的回应质量
+
+你不做：
+- 评判哪个观点对错
+- 为参与者生成思考模板（他们自己决定怎么想）"""
+
+        messages = build_speak_prompt(
+            agent_name=self.name,
+            soul_text=self.soul.get_full_prompt(),
+            topic=context.topic,
+            whiteboard=context.whiteboard_text,
+            archive=context.archive_text,
+            summarized_history=context.summarized_history,
+            recent_messages=context.recent_messages,
+            action_instruction=action,
+            language=language,
+        )
+        try:
+            result = llm.chat_structured(messages, StrategyOutputV2)
+            if result:
+                self._last_anchor_question = result.current_question
+                logger.info(
+                    f"[Strategist] V2 战略决策: "
+                    f"question={result.current_question[:50]}..., "
+                    f"intent={result.discussion_intent}, "
+                    f"hints={len(result.thinking_hints)}, "
+                    f"updates={len(result.agenda_updates)}"
+                )
+            return result
+        except Exception as e:
+            logger.warning(f"[Strategist] V2 战略决策失败: {e}")
+            return None
 
     # ------------------------------------------------------------------
     # 向后兼容：保留旧接口，内部委托到新实现

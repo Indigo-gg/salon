@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from src.llm.client import LLMClient
     from src.llm.token_tracker import TokenUsageTracker
     from src.memory import MemorySystem
+    from src.memory.stream import EpisodeTracker
     from src.output.transcript import TranscriptWriter
 
 logger = logging.getLogger(__name__)
@@ -104,6 +105,12 @@ class ModeContext:
 
     # 记录员分析结果（阶段 1 新增）
     last_round_analysis: RoundAnalysis | None = None
+
+    # 问题集追踪（v2 新增）
+    episode_tracker: EpisodeTracker | None = None
+
+    # 上一轮的原始信号（用于计算互动密度等跨轮信号）
+    last_raw_signals: object | None = None  # RawSignals from previous round
 
     # 运行时状态（由框架层管理）
     round_num: int = 0

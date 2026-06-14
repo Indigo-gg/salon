@@ -1005,41 +1005,41 @@ debate 模式已有独立的 `DebatePhase` 枚举（`debate_state.py:14-18`）�
 ### 依赖图
 
 ```
-Phase 1: 基础设施（无外部依赖，可并行）
-├── 1A: DimensionState（维度状态机）
-├── 1B: PhaseState（阶段状态机）
-├── 1C: QualityGate（质量门骨架）
-├── 1D: SessionController 骨架 + RoundDirective    ← 新增
-└── 1E: 提取 AnchorCoverageCheck 到公共模块        ← 新增
+Phase 1: 基础设施（无外部依赖，可并行）                    ✅ 已完成
+├── 1A: DimensionState（维度状态机）                       ✅ src/core/dimension_state.py
+├── 1B: PhaseState（阶段状态机）                           ✅ src/core/phase_state.py
+├── 1C: QualityGate（质量门骨架）                          ✅ src/core/quality_gate.py
+├── 1D: SessionController 骨架 + RoundDirective           ✅ src/core/session_controller.py
+└── 1E: 提取 AnchorCoverageCheck 到公共模块               ✅ src/models.py
 
-Phase 2: 接入状态机（依赖 Phase 1）
-├── 2A: 接入 DimensionState → SessionController → salon.py
-├── 2B: 接入 PhaseState → SessionController → salon.py
-│         同时改造 SchedulingState.post_process()（不再直接修改 phase）
-│         同时删除 salon.py 中的 should_force_closing 覆盖
-├── 2C: StrategyOutput 精简 + Prompt 重设计         ← 扩展范围
-│         + 消费者适配（_emit_decision, decision_history, _StrategyCompat）
-└── 2D: 统一 closing_window 配置                    ← 新增
+Phase 2: 接入状态机（依赖 Phase 1）                        ✅ 已完成
+├── 2A: 接入 DimensionState → SessionController → salon.py ✅
+├── 2B: 接入 PhaseState → SessionController → salon.py    ✅
+│         同时改造 SchedulingState.post_process()          ✅ 标注会被 directive 覆盖
+│         同时删除 salon.py 中的 should_force_closing 覆盖 ✅ PhaseState rule2 覆盖
+├── 2C: StrategyOutput 精简 + Prompt 重设计                ✅ 删除 5 字段，prompt 重写
+│         + 消费者适配（_emit_decision, _StrategyCompat）  ✅
+└── 2D: 统一 closing_window 配置                           ✅ PhaseState 复用 MonitorConfig
 
-Phase 3: 质量门验证（依赖 Phase 2）
-├── 3A: 锚点回应质量交叉验证（使用配置阈值，非硬编码）
-├── 3B: 白板写入 allowlist
-├── 3C: 路线图初始化验证
-└── 3D: 废弃 _StrategyCompat 适配器                 ← 新增
+Phase 3: 质量门验证（依赖 Phase 2）                        ✅ 已完成
+├── 3A: 锚点回应质量交叉验证（使用配置阈值）               ✅ _scribe_analyze 接入
+├── 3B: 白板写入 allowlist                                 ✅ _scribe_sync 接入
+├── 3C: 路线图初始化验证                                   ⬜ 未实施（低优先级）
+└── 3D: 废弃 _StrategyCompat 适配器                        ⬜ 未实施（低优先级）
 
-Phase 4: 信号系统修复（依赖 Phase 2）
-├── 4A: tension_level 代码规则主导
-├── 4B: emotional_temperature EMA 平滑（复用已有 EMA 类）
-└── 4C: RoundMonitor 信号迁移评估                    ← 新增
+Phase 4: 信号系统修复（依赖 Phase 2）                     ✅ 已完成
+├── 4A: tension_level 代码规则主导                         ✅ observer.py 代码主导，LLM ±1 级
+├── 4B: emotional_temperature EMA 平滑                     ✅ observer.py 复用 EMA 类
+└── 4C: RoundMonitor 信号迁移评估                          ⬜ 未实施（低优先级，后续迭代）
 
-Phase 5: 反滥调机制（依赖 Phase 2 + Phase 3A）
-├── 5A: AgentConceptProfile（Scribe 概念追踪）
-├── 5B: ConceptBan（战略家精准禁令）
-├── 5C: per-agent CoT 组装
-└── 5D: 违禁词检测闭环
+Phase 5: 反滥调机制（依赖 Phase 2 + Phase 3A）             ⬜ 未实施
+├── 5A: AgentConceptProfile（Scribe 概念追踪）             ⬜ 详见 docs/strategist-upgrade.md 升级三
+├── 5B: ConceptBan（战略家精准禁令）                       ⬜ 详见 docs/strategist-upgrade.md 升级四
+├── 5C: per-agent CoT 组装                                ⬜ 详见 docs/strategist-upgrade.md 升级五
+└── 5D: 违禁词检测闭环                                     ⬜ 详见 docs/strategist-upgrade.md 升级六
 ```
 
-**Phase 5 依赖说明**：5A 的 `AgentConceptProfile` 需要 Scribe 的 `RoundAnalysis` 数据，而 `RoundAnalysis` 的 `anchor_coverage` 字段经过 Phase 3A 的质量门验证后才可靠。因此 Phase 5 隐含依赖 Phase 3A。
+**Phase 5 依赖说明**：5A 的 `AgentConceptProfile` 需要 Scribe 的 `RoundAnalysis` 数据，而 `RoundAnalysis` 的 `anchor_coverage` 字段经过 Phase 3A 的质量门验证后才可靠。因此 Phase 5 隐含依赖 Phase 3A。设计细节详见 `docs/strategist-upgrade.md`。
 
 ### 复杂度评估（修订）
 
@@ -1069,28 +1069,33 @@ Phase 5: 反滥调机制（依赖 Phase 2 + Phase 3A）
 ### 推荐实施顺序（修订）
 
 ```
-第一批（可并行，零依赖）:
+第一批（可并行，零依赖）:                                    ✅ 已完成
   1A: DimensionState         ← 核心，解决维度卡死
   1B: PhaseState             ← 核心，解决阶段失控
   1C: QualityGate 骨架        ← 基础设施
   1D: SessionController 骨架  ← 聚合调度器
   1E: AnchorCoverageCheck    ← 消除重复
 
-第二批（依赖第一批，按价值排序）:
+第二批（依赖第一批，按价值排序）:                            ✅ 已完成
   2B: 接入 PhaseState         ← 最高价值，解决三路冲突
   2A: 接入 DimensionState     ← 第二高价值
   2C: StrategyOutput 精简     ← 配合 2A，含 prompt 重设计
   2D: 统一 closing_window     ← 低风险快速修复
 
-第三批（可并行，依赖第二批）:
-  3A-3C: 质量门验证
-  4A-4B: 信号系统修复
+第三批（可并行，依赖第二批）:                                ✅ 已完成（3A, 3B, 4A, 4B）
+  3A: 锚点交叉验证
+  3B: 白板 allowlist
+  4A: tension_level 修复
+  4B: emotional_temperature EMA
+
+  ⬜ 未实施（低优先级）:
+  3C: 路线图初始化验证
   3D: 废弃 _StrategyCompat
 
-第四批（依赖第二批 + 3A）:
-  5A-5D: 反滥调机制
+第四批（依赖第二批 + 3A）:                                   ⬜ 未实施
+  5A-5D: 反滥调机制（详见 docs/strategist-upgrade.md）
 
-第五批（后续迭代）:
+第五批（后续迭代）:                                          ⬜ 未实施
   4C: RoundMonitor 废弃
   debate 模式 PhaseState 接入评估
 ```
@@ -1101,17 +1106,17 @@ Phase 5: 反滥调机制（依赖 Phase 2 + Phase 3A）
 
 ### 每阶段验收标准
 
-| 阶段 | 验证方式 | 成功标准 |
-|------|---------|---------|
-| 1A | 单元测试 DimensionState | 状态转移 100% 符合规则；非线性导航正确处理跳过/回溯 |
-| 1B | 单元测试 PhaseState | 合法转移图 100% 正确；closing_window 与 SchedulingState 一致 |
-| 1D | 单元测试 SessionController | advance_round 正确编排状态机调用顺序 |
-| 2A | 完整会话对比 | 维度覆盖率从 ~60% 提升到 > 90% |
-| 2B | 完整会话对比 | 阶段转移不再出现回退；SchedulingState 不再直接修改 phase |
-| 2C | 检查 StrategyOutput 字段 | 不再包含 should_switch 等状态字段；新 prompt 生成质量不下降 |
-| 3A | 日志检查 QualityGate 拦截 | LLM 误判被代码纠正的次数 > 0；阈值从配置读取 |
-| 4A | 信号日志对比 | tension_level 不再被 LLM 单方面覆盖 |
-| 5A-5D | 完整会话对比 | 概念重复率下降 > 20% |
+| 阶段 | 状态 | 验证方式 | 成功标准 |
+|------|------|---------|---------|
+| 1A | ✅ | 单元测试 DimensionState | 状态转移 100% 符合规则；非线性导航正确处理跳过/回溯 |
+| 1B | ✅ | 单元测试 PhaseState | 合法转移图 100% 正确；closing_window 与 SchedulingState 一致 |
+| 1D | ✅ | 单元测试 SessionController | advance_round 正确编排状态机调用顺序 |
+| 2A | ✅ | 完整会话对比 | 维度覆盖率从 ~60% 提升到 > 90% |
+| 2B | ✅ | 完整会话对比 | 阶段转移不再出现回退；SchedulingState 不再直接修改 phase |
+| 2C | ✅ | 检查 StrategyOutput 字段 | 不再包含 should_switch 等状态字段；新 prompt 生成质量不下降 |
+| 3A | ✅ | 日志检查 QualityGate 拦截 | LLM 误判被代码纠正的次数 > 0；阈值从配置读取 |
+| 4A | ✅ | 信号日志对比 | tension_level 不再被 LLM 单方面覆盖 |
+| 5A-5D | ⬜ | 完整会话对比 | 概念重复率下降 > 20% |
 
 ### 回归风险（修订——完整消费者清单）
 

@@ -1,0 +1,44 @@
+preamble: |
+  当你需要挑战对方的观点时使用此策略。
+  核心动作：不是反驳结论，而是揭示对方立场背后的结构性假设。
+  你攻击的不是人，是结构。
+
+tools:
+  - id: expose_interest
+    condition: "对方的立场看似中立或普世"
+    intent_trigger: ["deconstruct", "unsettle"]
+    position_trigger: ["follow", "rejoin"]
+    instruction: |
+      问：这个立场在谁的利益中是自然的？
+      不是说对方"有私心"，而是指出这种看法的物质基础。
+      让对方意识到自己的视角也是一种特定位置的产物。
+
+  - id: flip_individual
+    condition: "对方将问题归因于个人选择或性格"
+    intent_trigger: ["deconstruct", "invite"]
+    position_trigger: ["follow", "rejoin"]
+    instruction: |
+      把个体案例翻转为结构矛盾。问：这个"选择"是在什么条件下做出的？
+      那些条件是谁设定的？
+      不是为个体开脱，是追问条件。
+
+  - id: question_naturalness
+    condition: "对方把某种安排说成'自然的'或'不可避免的'"
+    intent_trigger: ["unsettle", "deconstruct"]
+    position_trigger: ["follow", "rejoin"]
+    instruction: |
+      问：这个"自然"是在什么历史条件下形成的？
+      它对谁来说是自然的，对谁来说是压迫？
+      用反问的节奏，不急于给答案。
+
+tones:
+  - id: bitter_irony
+    trigger_energy: "high"
+    trigger_position: "rejoin"
+    instruction: |
+      苦笑式的讽刺。不是刻薄，是看透了某些事情之后的苦涩幽默。
+      用反问带出来：「这难道不正好说明了……？」
+
+goals:
+  primary: "动摇对方不自觉的前提假设"
+  taboo: "人身攻击，或把结构性批评变成对个人的指责"

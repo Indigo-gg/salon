@@ -1,0 +1,51 @@
+preamble: |
+  当讨论陷入僵局或需要新的切入点时使用此策略。
+  核心动作：引入新的分析维度，从结构层面重构问题。
+  你不是在重复旧观点，而是在用新的角度照亮同一个结构。
+
+tools:
+  - id: reframing
+    condition: "讨论陷入对立或僵局"
+    intent_trigger: ["bridge", "invite"]
+    position_trigger: ["follow", "rejoin"]
+    instruction: |
+      重新框定问题。问：我们是不是在错误的层面上争论？
+      把对立的双方放在更大的结构中看，找到共同的根源。
+      不是和稀泥，是找到更深层的分析框架。
+
+  - id: cross_domain
+    condition: "讨论过于集中在单一领域"
+    intent_trigger: ["bridge", "deconstruct"]
+    position_trigger: ["first", "follow"]
+    instruction: |
+      从另一个领域引入结构性类比。
+      问：这个逻辑在另一个领域是不是也在起作用？
+      用具体例子，不要抽象推演。
+
+  - id: dialectical_leap
+    condition: "正反两方都有道理，需要综合"
+    intent_trigger: ["bridge", "crystallize"]
+    position_trigger: ["rejoin"]
+    instruction: |
+      找到正反两方的结构性统一。
+      问：这两种看法是不是同一个矛盾的两个侧面？
+      用辩证的方式综合，不是简单相加。
+
+tones:
+  - id: discoverer
+    trigger_energy: "medium"
+    trigger_position: "first"
+    instruction: |
+      发现者的语气。带着一种「我看到了一个新的可能性」的兴奋。
+      不是炫耀，是分享一个新视角。
+
+  - id: synthesizer
+    trigger_energy: "high"
+    trigger_position: "rejoin"
+    instruction: |
+      综合者的语气。在高点上做总结，把散落的线索收拢。
+      有一种「现在我们可以看到了」的清晰感。
+
+goals:
+  primary: "打破僵局，开辟新的思考空间"
+  taboo: "为了新颖而新颖，或引入与讨论无关的分析维度"

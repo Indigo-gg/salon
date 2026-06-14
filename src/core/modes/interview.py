@@ -271,7 +271,7 @@ def _process_speech(ctx: ModeContext, agent: BaseAgent, output: SpeechOutput, ro
     ctx.memory.stream.add_message(message)
     ctx.transcript.write_message(message)
 
-    role_tag = {"moderator": "Mod", "participant": "Agent", "scribe": "Scribe"}.get(agent.role, "Agent")
+    role_tag = {"moderator": "Mod", "participant": "Agent", "scribe": "Scribe", "strategist": "Strat"}.get(agent.role, "Agent")
     print(f"\n[Round {round_num}] [{role_tag}] {agent.name}:")
     print(f"  {output.speech}")
 

@@ -6,6 +6,7 @@ from src.agents.base import BaseAgent, DiscussionContext
 from src.config import SalonConfig
 
 if TYPE_CHECKING:
+    from src.core.agenda_graph import AgendaGraph
     from src.memory import MemorySystem
 
 
@@ -30,6 +31,7 @@ class ContextManager:
         memory: MemorySystem,
         round_number: int,
         context_type: str = "speak",
+        agenda_graph: AgendaGraph | None = None,
     ) -> DiscussionContext:
         """为指定 Agent 构建上下文。
 
@@ -52,8 +54,8 @@ class ContextManager:
         max_tokens = budget_map.get(context_type, ctx_config.speak_max_tokens)
 
         # Topic（所有类型都需要）
-        topic_entries = memory.whiteboard.sections.get("current_topic", [])
-        topic_text = topic_entries[-1].content if topic_entries else ""
+        focus_entries = memory.whiteboard.sections.get("current_focus", [])
+        topic_text = focus_entries[-1].content if focus_entries else ""
 
         # 白板视野分离
         whiteboard_text = memory.whiteboard.to_prompt_text(round_number)   # 全景（主持人/记录员）
@@ -141,9 +143,21 @@ class ContextManager:
 
         # 获取该 agent 的论证栈（含动态计算的 used_arguments）
         used_arguments = self._compute_used_arguments(agent.agent_id, memory)
-        agent_memory_text = memory.get_or_create_memory(agent.agent_id).to_prompt_text(
+        agent_stack = memory.get_or_create_memory(agent.agent_id)
+        agent_memory_text = agent_stack.to_prompt_text(
             used_arguments=used_arguments
         )
+
+        # v2: 构建记忆注入（立场图谱 + 未回应挑战 + 节点级上下文）
+        current_node_id = agenda_graph.current_node_id if agenda_graph else None
+        memory_injection = self._build_memory_injection(agent_stack, memory, current_node_id, agenda_graph)
+
+        # 将记忆注入附加到 agent_memory_text
+        if memory_injection:
+            if agent_memory_text:
+                agent_memory_text += "\n\n" + memory_injection
+            else:
+                agent_memory_text = memory_injection
 
         return DiscussionContext(
             topic=topic_text,
@@ -176,6 +190,68 @@ class ContextManager:
                     if concept_name and concept_name in msg.content:
                         used.append(concept_name)
         return list(set(used))
+
+    def _build_memory_injection(
+        self,
+        agent_stack,
+        memory: MemorySystem,
+        current_node_id: str | None = None,
+        agenda_graph: AgendaGraph | None = None,
+    ) -> str:
+        """构建 v2 记忆注入（立场图谱 + 未回应挑战 + 节点级上下文）。
+
+        总量控制在 memory_injection.max_tokens 以内。
+        """
+        mi_config = self.config.memory_injection
+        if not mi_config.enabled:
+            return ""
+
+        parts = []
+
+        # 1. 立场图谱注入（从 ArgumentStack 的 PositionMap）
+        #    优先使用当前节点 + 依赖节点的相关立场，降级到最近 N 个
+        if hasattr(agent_stack, 'position_map') and agent_stack.position_map.stances:
+            relevant_nodes = []
+            if current_node_id:
+                relevant_nodes.append(current_node_id)
+                if agenda_graph:
+                    relevant_nodes += agenda_graph.get_dependencies(current_node_id)
+            if not relevant_nodes:
+                relevant_nodes = list(agent_stack.position_map.stances.keys())[-mi_config.max_stances:]
+            stance_text = agent_stack.position_map.to_prompt_text(relevant_nodes)
+            if stance_text:
+                parts.append(stance_text)
+
+        # 2. 未回应挑战注入（从 ArgumentStack 的 ArgumentInventory）
+        if hasattr(agent_stack, 'argument_inventory'):
+            challenge_text = agent_stack.argument_inventory.to_prompt_text(limit=mi_config.max_challenges)
+            if challenge_text:
+                parts.append(challenge_text)
+
+        # 3. 节点级共识/分歧注入（从白板按 node_id 过滤）
+        if current_node_id:
+            node_entries = memory.whiteboard.get_by_node(
+                current_node_id,
+                sections=["consensus", "disagreements"],
+            )
+            if node_entries:
+                node_parts = ["【当前问题上的共识与分歧】"]
+                for entry in node_entries:
+                    node_parts.append(f"- [{entry.section}] {entry.content}")
+                parts.append("\n".join(node_parts))
+
+        if not parts:
+            return ""
+
+        result = "\n\n".join(parts)
+        # 截断到配置的 token 上限
+        max_tokens = mi_config.max_tokens
+        tokens = estimate_tokens(result)
+        if tokens > max_tokens:
+            ratio = max_tokens / tokens
+            max_chars = int(len(result) * ratio * 0.8)
+            result = result[:max_chars] + "..."
+        return result
 
     def _truncate_to_budget(self, sections: dict[str, str], max_tokens: int = 0) -> dict[str, str]:
         """截断各区段到预算内。

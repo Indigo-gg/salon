@@ -148,7 +148,7 @@ class Orchestrator:
 
         for raw_id in agent_ids:
             aid = raw_id.strip()
-            if not aid or aid in ("moderator", "scribe"):
+            if not aid or aid in ("moderator", "scribe", "strategist"):
                 continue
             soul_path = souls_dir / f"{aid}.md"
             if not soul_path.exists():
@@ -387,8 +387,8 @@ class Orchestrator:
             return
 
         text = "\n".join(f"{m.agent_name}: {m.content}" for m in messages)
-        topic = ctx.memory.whiteboard.sections.get("current_topic", [])
-        topic_text = topic[0].content if topic else "discussion"
+        focus = ctx.memory.whiteboard.sections.get("current_focus", [])
+        topic_text = focus[0].content if focus else "discussion"
 
         summary_messages = build_summary_prompt(topic_text, text)
         if ctx.token_tracker:
@@ -660,7 +660,7 @@ def _process_speech(ctx: ModeContext, agent: BaseAgent, output, round_num: int, 
         understood_claims=output.understood_claims,
     )
 
-    role_tag = {"moderator": "Mod", "participant": "Agent", "scribe": "Scribe"}.get(agent.role, "Agent")
+    role_tag = {"moderator": "Mod", "participant": "Agent", "scribe": "Scribe", "strategist": "Strat"}.get(agent.role, "Agent")
     print(f"\n[Round {round_num}] [{role_tag}] {agent.name}:")
     print(f"  {output.speech}")
 

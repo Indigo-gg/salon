@@ -95,11 +95,13 @@ class QualityGate:
     def validate_whiteboard_operations(ops: list) -> list:
         """代码级白板操作验证——allowlist 机制。"""
         SCRIBE_ALLOWED_SECTIONS = {
-            "current_focus", "consensus", "disagreements", "backlog",
-            "surprises", "active_concepts", "dimension_map", "search_materials",
+            "current_focus", "discussion_phase",
+            "consensus", "disagreements",
+            "surprises", "active_concepts",
+            "search_materials", "concept_load",
         }
         SCRIBE_FORBIDDEN_SECTIONS = {
-            "agenda_trace",  # 仅 moderator 可写
+            "agenda_trace", "backlog", "current_topic", "dimension_map",  # v2 deprecated
         }
 
         validated = []

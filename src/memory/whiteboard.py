@@ -14,6 +14,7 @@ class WhiteboardEntry:
     added_by: str
     metadata: dict = field(default_factory=dict)
     cold: bool = False  # 冷板凳标记：被 TTL 过期后置 True，保留在内存但不喂给 LLM
+    node_id: str | None = None  # v2: 关联的议程图节点 ID，None 表示全局条目
 
     def to_dict(self) -> dict:
         """序列化为 dict（用于 JSON 存储）。"""
@@ -22,6 +23,8 @@ class WhiteboardEntry:
             d["metadata"] = self.metadata
         if self.cold:
             d["cold"] = True
+        if self.node_id:
+            d["node_id"] = self.node_id
         return d
 
     @classmethod
@@ -33,6 +36,7 @@ class WhiteboardEntry:
             added_by=data.get("added_by", "restored"),
             metadata=data.get("metadata", {}),
             cold=data.get("cold", False),
+            node_id=data.get("node_id"),
         )
 
 
@@ -43,7 +47,7 @@ class SharedWhiteboard:
         self.compression_threshold_chars = config.compression_threshold_chars
         self.cold_storage_ttl = config.cold_storage_ttl
         if topic:
-            self.sections["current_topic"].append(WhiteboardEntry(
+            self.sections["current_focus"].append(WhiteboardEntry(
                 content=topic, round=0, added_by="system",
             ))
 
@@ -55,6 +59,7 @@ class SharedWhiteboard:
         round_num: int = 0,
         added_by: str = "system",
         metadata: dict | None = None,
+        node_id: str | None = None,
     ) -> None:
         if section not in self.sections:
             return
@@ -64,7 +69,7 @@ class SharedWhiteboard:
         if action == "add":
             entries.append(WhiteboardEntry(
                 content=content, round=round_num, added_by=added_by,
-                metadata=metadata or {},
+                metadata=metadata or {}, node_id=node_id,
             ))
         elif action in ["remove", "delete"]:
             self.sections[section] = [e for e in entries if e.content != content]
@@ -103,6 +108,25 @@ class SharedWhiteboard:
         """返回指定板块中未进入冷板凳的活跃条目。"""
         return [e for e in self.sections.get(section, []) if not e.cold]
 
+    def get_by_node(
+        self,
+        node_id: str,
+        sections: list[str] | None = None,
+    ) -> list[WhiteboardEntry]:
+        """按 node_id 过滤条目，返回关联到指定议程图节点的活跃条目。
+
+        Args:
+            node_id: 议程图节点 ID
+            sections: 限定搜索的板块列表，None 表示搜索所有板块
+        """
+        target_sections = sections or list(self.sections.keys())
+        result = []
+        for section_key in target_sections:
+            for entry in self.sections.get(section_key, []):
+                if not entry.cold and entry.node_id == node_id:
+                    result.append(entry)
+        return result
+
     def to_prompt_text(self, current_round: int = 0) -> str:
         # 先执行冷板凳归档
         self._archive_stale_entries(current_round)
@@ -111,28 +135,18 @@ class SharedWhiteboard:
         labels = {
             "current_focus": "当前的焦点（即刻交锋点）",
             "discussion_phase": "讨论所处阶段",
-            "current_topic": "全局主题",
             "consensus": "已达成的共识",
             "disagreements": "活跃的分歧",
-            "backlog": "议题积压区",
             "surprises": "意外发现",
-            "agenda_trace": "议程轨迹",
             "active_concepts": "活跃概念清单",
             "search_materials": "检索素材池",
             "concept_load": "概念负荷状态",
-            "dimension_map": "讨论维度地图",
         }
         for key, entries in self.sections.items():
             if not entries:
                 continue
 
-            # 议程轨迹：保留第 1 条 + 最近 3 条（首尾保留法）
-            if key == "agenda_trace":
-                active = [e for e in entries if not e.cold]
-                if len(active) > 4:
-                    active = [active[0]] + active[-3:]
-            else:
-                active = [e for e in entries if not e.cold]
+            active = [e for e in entries if not e.cold]
 
             if active:
                 label = labels.get(key, key)
@@ -146,10 +160,6 @@ class SharedWhiteboard:
         focus_entries = self._get_active_entries("current_focus")
         if focus_entries:
             parts.append(f"焦点：{focus_entries[-1].content}")
-        elif self.sections.get("current_topic"):
-            topic_active = self._get_active_entries("current_topic")
-            if topic_active:
-                parts.append(f"主题：{topic_active[-1].content}")
 
         disagreements = self._get_active_entries("disagreements")
         if disagreements:
@@ -206,16 +216,12 @@ class SharedWhiteboard:
         labels = {
             "current_focus": "当前的焦点（即刻交锋点）",
             "discussion_phase": "讨论所处阶段",
-            "current_topic": "全局主题",
             "consensus": "已达成的共识",
             "disagreements": "活跃的分歧",
-            "backlog": "议题积压区",
             "surprises": "意外发现",
-            "agenda_trace": "议程轨迹",
             "active_concepts": "活跃概念清单",
             "search_materials": "检索素材池",
             "concept_load": "概念负荷状态",
-            "dimension_map": "讨论维度地图",
         }
 
         # 活跃条目

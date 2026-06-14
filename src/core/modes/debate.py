@@ -101,7 +101,7 @@ class DebateModeStrategy(DialogueModeStrategy):
                      f"closing={debate_config.closing_per_side*2}")
 
         # 更新白板初始状态
-        ctx.memory.whiteboard.update("current_topic", "add", debate_config.resolution, round_num=0, added_by="system")
+        ctx.memory.whiteboard.update("current_focus", "add", debate_config.resolution, round_num=0, added_by="system")
 
         # 构建 all_agents（按阵营顺序）
         aff_agents = [a for a in ctx.participants if a.agent_id in debate_config.affirmative_ids]
@@ -262,8 +262,8 @@ class DebateModeStrategy(DialogueModeStrategy):
         return intents
 
     def _select_best_debater(self, intents: dict[str, SpeakIntent]) -> str:
-        """启发式选择最有攻击性的发言者。优先级：Dissent > Ask > New_Angle > Extend > Clarify。"""
-        priority = {"Dissent": 0, "Ask": 1, "New_Angle": 2, "Extend": 3, "Clarify": 4, "Pass": 5}
+        """启发式选择最有攻击性的发言者。优先级：Dissent > Thesis > Ask > New_Angle > Extend > Concede > Pass。"""
+        priority = {"Dissent": 0, "Thesis": 1, "Ask": 2, "New_Angle": 3, "Extend": 4, "Concede": 5, "Pass": 6}
         sorted_intents = sorted(intents.items(), key=lambda x: priority.get(x[1].intent_type, 99))
         return sorted_intents[0][0]
 

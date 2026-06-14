@@ -72,7 +72,7 @@ class ModeratorAgent(BaseAgent):
         context: DiscussionContext,
         intents: dict[str, str],
         llm: LLMClient,
-        max_speakers: int = 3,
+        min_speakers: int = 2,
         signal_injection: str = "",
         perception_data: str = "",
         round_num: int = 1,
@@ -109,8 +109,9 @@ class ModeratorAgent(BaseAgent):
             f"{round_status}"
             "审阅当前白板（Whiteboard）、最新讨论记录，以及本轮所有选手的【举手意图】。\n\n"
             "## 做出调度判断\n"
-            "1. **筛选与排序发言人 (`speakers`)**：评估各选手的意图，选出最有价值的发言者。"
-            f"本轮最多选 {max_speakers} 人（参与者 {num_participants} 人的一半+1）。"
+            "1. **筛选与排序发言人 (`speakers`)**：评估各选手的意图，选出多位有价值的发言者。"
+            f"本轮至少选 {min_speakers} 人（参与者 {num_participants} 人的一半+1），最多可选全部参与者。"
+            "**不要只选 1 人——沙龙的意义在于多方对话，至少安排 2 人发言。**"
             "优先让能推进共识、提供新论据或提出尖锐反驳的人发言。如果你觉得某人很久没说话且意图不错，可以优先。\n"
             "**重要：`speakers` 字段必须填 agent ID（如 `participant_1`），不要填角色名字（如 苏老迪）。**\n"
             "2. **剔除捣乱者 (`reject_intents`)**：如果有人的意图完全跑题，或者只是复述废话，把他们的 Agent ID 放进 reject_intents。\n"
@@ -153,15 +154,20 @@ class ModeratorAgent(BaseAgent):
             decision = llm.chat_structured(messages, AgendaDecision)
             # 更新内部状态
             self._current_phase = decision.phase
-            # 裁剪 speakers 到 max_speakers
-            if len(decision.speakers) > max_speakers:
-                decision.speakers = decision.speakers[:max_speakers]
+            # 保底：确保至少 min_speakers 人发言
+            if len(decision.speakers) < min_speakers:
+                all_aids = [aid for aid in intents.keys() if intents[aid]]
+                for aid in all_aids:
+                    if aid not in decision.speakers:
+                        decision.speakers.append(aid)
+                    if len(decision.speakers) >= min_speakers:
+                        break
             return decision
         except Exception as e:
             logger.warning(f"Moderator decision failed: {e}, falling back to random selection")
             valid_aids = [aid for aid in intents.keys() if intents[aid]]
             random.shuffle(valid_aids)
-            selected = valid_aids[:max_speakers]
+            selected = valid_aids[:max(min_speakers, len(valid_aids))]
             logger.info(f"Fallback: randomly selected {selected} from {valid_aids}")
             return AgendaDecision(
                 notice="",

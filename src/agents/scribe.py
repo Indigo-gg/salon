@@ -32,6 +32,15 @@ class CoveredDimension(BaseModel):
 
 
 
+class StanceFlag(BaseModel):
+    """立场一致性校验标记。"""
+    agent_id: str = Field(description="角色 ID")
+    question_id: str = Field(description="关联的问题节点 ID")
+    declared_stance: str = Field(description="角色自声明的立场")
+    actual_argument: str = Field(description="角色实际的论证")
+    inconsistency: str = Field(description="不一致的描述")
+
+
 class RoundAnalysis(BaseModel):
     """记录员每轮输出的结构化分析"""
     arguments: list[ArgumentSummary] = Field(default_factory=list, description="每个发言者的核心论点")
@@ -42,6 +51,15 @@ class RoundAnalysis(BaseModel):
         default=None,
         description="锚定问题回应检查（如果本轮有锚定问题）"
     )
+    # v2 新增字段
+    stance_inconsistencies: list[StanceFlag] = Field(
+        default_factory=list,
+        description="检测到的立场不一致：角色声明的立场与实际论证的偏差"
+    )
+    speech_episode_mapping: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description="发言 ID -> [主归属问题节点 ID, ...交叉引用问题节点 ID]"
+    )
 
 
 class WhiteboardOperation(BaseModel):
@@ -50,10 +68,14 @@ class WhiteboardOperation(BaseModel):
         json_schema_extra={"enum": ["rewrite", "add", "clear_section", "delete"]}
     )
     section: str = Field(
-        description="要操作的板块（注意：agenda_trace 由主持人自动维护，不可操作）",
-        json_schema_extra={"enum": ["current_focus", "discussion_phase", "current_topic", "consensus", "disagreements", "backlog", "surprises", "active_concepts", "search_materials", "dimension_map"]}
+        description="要操作的板块",
+        json_schema_extra={"enum": ["current_focus", "discussion_phase", "consensus", "disagreements", "surprises", "active_concepts", "search_materials", "concept_load"]}
     )
     content: str = Field(default="", description="操作内容。如果是rewrite，请提供凝练的总结覆盖旧内容；如果是delete，提供要删除的完整旧内容以便匹配。clear_section不需要此字段。")
+    node_id: str | None = Field(
+        default=None,
+        description="关联的议程图节点 ID。填写后该条目将关联到特定问题节点，用于节点级共识/分歧追踪。"
+    )
 
 
 class WhiteboardSync(BaseModel):
@@ -81,12 +103,9 @@ class ScribeAgent(BaseAgent):
         section_labels = {
             "current_focus": "当前焦点",
             "discussion_phase": "讨论阶段",
-            "current_topic": "全局主题",
             "consensus": "共识",
             "disagreements": "分歧",
-            "backlog": "议题积压区",
             "surprises": "意外发现",
-            "agenda_trace": "议程轨迹",
         }
 
         for section_key, entries in whiteboard_sections.items():
@@ -139,7 +158,6 @@ class ScribeAgent(BaseAgent):
         section_labels = {
             "consensus": "已达成的共识",
             "disagreements": "未解决的分歧",
-            "backlog": "搁置的议题",
             "surprises": "意外发现",
             "current_focus": "最终焦点",
         }
@@ -199,8 +217,7 @@ class ScribeAgent(BaseAgent):
             "   【待回答问题处理】如果 current_focus 中有标记为【待回答】的主持人问题，检查最近的发言是否有人直接回答了它。如果已有人回答，使用 rewrite 将其更新为新的焦点或删除【待回答】标记。如果仍无人直接回答，保留该标记，不要用其他焦点覆盖它。\n"
             "2. discussion_phase（讨论阶段）：讨论进行到了哪一步（如开场陈述、自由探索、深度交锋、收敛共识等）？\n"
             "3. 核心论点与分歧：是否有新共识形成？分歧点是否发生了转移？在添加任何新分歧之前，必须检查是否与已有焦点重合；如果重合，必须使用 `rewrite` 将其合并为一条最精准的描述，绝对禁止单纯追加（add）。\n"
-            "【Diff & Merge 强制要求】：如果你发现白板中有任何过时的、已被解决的、或者冗长重复的内容，必须使用 `delete` 或 `rewrite` 操作将其清理。保持白板内容紧凑（子弹笔记风格）且具有高度的相关导向性。\n"
-            "【注意】agenda_trace（议程轨迹）板块由主持人自动维护，请勿操作此板块。"
+            "【Diff & Merge 强制要求】：如果你发现白板中有任何过时的、已被解决的、或者冗长重复的内容，必须使用 `delete` 或 `rewrite` 操作将其清理。保持白板内容紧凑（子弹笔记风格）且具有高度的相关导向性。"
         )
 
         # 字数阈值压缩触发：注入压缩警告
@@ -235,22 +252,6 @@ class ScribeAgent(BaseAgent):
             "只提取对后续讨论有引用价值的具体事实，不要提取通用知识或推理。"
             "如果 search_materials 中已有相同来源的条目，不要重复添加。"
             "如果不需要更新，返回空操作列表即可。"
-        )
-
-        # 维度地图维护指令
-        action += (
-            "\n\n【维度地图维护】\n"
-            "检查 dimension_map 板块中的维度列表。根据最近的讨论：\n"
-            "- 如果讨论明显触及了某个维度（status 为 blank 或 pending），将其 status 改为 active，depth +1\n"
-            "- 如果某个 active 维度已经充分讨论并达成了基本共识，将其 status 改为 covered\n"
-            "- 如果记录员分析发现了 new_angles（新的讨论角度），将它们作为新维度追加到 dimensions 列表中，status 为 blank\n"
-            "- 维度总数不超过 9 个（含 placeholder）。如果需要新增且已达上限，将一个已 covered 的维度 status 改为 archived\n"
-            "- 如果新增了任何维度（add 操作），同时更新 last_new_dimension_round 为当前轮次\n"
-            "- 使用 rewrite 操作更新整个 dimension_map section\n"
-            "- 如果不需要更新，返回空操作列表即可\n"
-            "\n"
-            "【重要】YAML 格式必须是字典（不是列表），结构如下：\n"
-            "```yaml\ndimensions:\n  - id: xxx\n    label: \"xxx\"\n    status: active\n    depth: 1\n    notes: \"xxx\"\n    type: core\nemergent: []\nlast_new_dimension_round: 3\n```"
         )
 
         messages = build_speak_prompt(

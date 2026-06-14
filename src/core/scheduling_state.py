@@ -10,7 +10,7 @@
 
     state = SchedulingState(config)
     state.update(raw, control, round_num, speaker_ids, all_agent_ids)
-    decision = state.post_process(decision, participants, intents, max_speakers)
+    decision = state.post_process(decision, participants, intents, min_speakers)
 """
 
 from __future__ import annotations
@@ -273,11 +273,11 @@ class SchedulingState:
     # -------------------------------------------------------------------
 
     @staticmethod
-    def silence_threshold(num_participants: int, max_speakers: int) -> int:
+    def silence_threshold(num_participants: int, min_speakers: int) -> int:
         """动态计算沉默保护阈值。目标：纯随机下触发概率 < 0.5%。"""
-        if max_speakers >= num_participants:
+        if min_speakers >= num_participants:
             return 999  # 每人都发言，不需要保护
-        p_silence = 1 - max_speakers / num_participants
+        p_silence = 1 - min_speakers / num_participants
         if p_silence <= 0:
             return 999
         return max(4, math.ceil(math.log(0.005) / math.log(p_silence)))
@@ -329,8 +329,8 @@ class SchedulingState:
 
         # 红线保护：沉默太久的 agent（不受战略约束影响）
         all_ids = [a.agent_id for a in participants]
-        max_speakers = len(all_ids) // 2 + 1
-        threshold = self.silence_threshold(len(all_ids), max_speakers)
+        min_speakers = len(all_ids) // 2 + 1
+        threshold = self.silence_threshold(len(all_ids), min_speakers)
         red_line = set()
         for agent_id, silence_count in self.consecutive_silence.items():
             if silence_count >= threshold:
@@ -357,18 +357,17 @@ class SchedulingState:
         current_speakers = set(decision.speakers or [])
         all_candidates = current_speakers | preferred | red_line
         ranked = sorted(all_candidates, key=sort_key)
-        final = ranked[:max_speakers]
+        final = list(ranked)  # 不截断上限，让更多人有机会发言
 
-        # 保底：至少 max_speakers 人发言（与主持人选人上限一致）
-        if len(final) < max_speakers:
-            # 从有意图的参与者中补充（按沉默轮次排序，最沉默的优先）
+        # 保底：至少 min_speakers 人发言
+        if len(final) < min_speakers:
             silence_ranked = sorted(
                 [aid for aid in all_ids if aid not in final and aid in all_intents],
                 key=lambda aid: self.consecutive_silence.get(aid, 0),
                 reverse=True,
             )
             for aid in silence_ranked:
-                if len(final) >= max_speakers:
+                if len(final) >= min_speakers:
                     break
                 final.append(aid)
 
@@ -379,12 +378,12 @@ class SchedulingState:
         decision: AgendaDecision,
         participants: list,
         intents: dict,
-        max_speakers: int,
+        min_speakers: int = 2,
     ) -> AgendaDecision:
         """第 3 层硬规则后处理。只拦截 LLM 明显犯错的情况。"""
 
         all_ids = [a.agent_id for a in participants]
-        threshold = self.silence_threshold(len(all_ids), max_speakers)
+        threshold = self.silence_threshold(len(all_ids), min_speakers)
         dyn = self.dynamic_thresholds(len(all_ids))
 
         # 规则 1：连续新颖度低的发言 ≥ N 次 → 根据历史决定行为
@@ -438,7 +437,7 @@ class SchedulingState:
                     f"speeches with low novelty (topic_shifts={self.topic_shifts_count})"
                 )
 
-        # 规则 3：连续沉默保护（优先插入，不被 max_speakers 截断）
+        # 规则 3：连续沉默保护（优先插入）
         speakers = list(decision.speakers) if decision.speakers else []
         protected = []
         for aid in all_ids:
@@ -449,6 +448,6 @@ class SchedulingState:
                                 f"(silent for {self.consecutive_silence[aid]} rounds, threshold={threshold})")
         if protected:
             speakers = protected + speakers  # 保护者优先
-        decision.speakers = speakers[:max_speakers]
+        decision.speakers = speakers
 
         return decision

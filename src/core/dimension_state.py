@@ -38,7 +38,8 @@ class DimensionState:
         self.dim_round_count: int = 0
         self.consecutive_low_coverage: int = 0
         self.max_rounds_per_dim: int = config.discussion.max_rounds_per_dimension
-        self.coverage_history: dict[str, list[str]] = {}  # dim_id -> [quality]
+        self.coverage_history: dict[str, list[str]] = {}  # dim_id -> ["quality:source", ...]
+        self.previous_dimension_summary: str = ""  # 上一维度的讨论总结（维度切换过渡用）
 
     @property
     def current_dimension_id(self) -> str:
@@ -61,6 +62,7 @@ class DimensionState:
         anchor_quality: str = "unknown",
         novelty_score: float = 0.5,
         speeches_since_novel: int = 0,
+        interaction_density: float = 1.0,
     ) -> tuple[bool, str]:
         """
         代码级维度切换判断。不依赖 LLM。
@@ -69,6 +71,11 @@ class DimensionState:
         1. 轮次超时（硬截断）
         2. 连续低质量回应（锚点被敷衍）
         3. 连续低新颖度发言（话题枯竭，复用 SchedulingState 信号）
+        4. 互动密度过低（参与者自说自话，缺乏交锋）
+
+        Args:
+            interaction_density: 上一轮的互动密度（0-1），由 reference_density
+                和 stance_opposition 加权计算。默认 1.0（无数据时不干预）。
 
         Returns:
             (should_switch, reason)
@@ -89,6 +96,20 @@ class DimensionState:
         if speeches_since_novel >= 3 and self.dim_round_count >= 2:
             return True, f"连续 {speeches_since_novel} 轮无新观点，当前维度话题枯竭"
 
+        # 规则4：参与者已表态但缺乏交锋（互动密度过低）
+        if self.dim_round_count >= 3 and interaction_density < 0.2:
+            dim_quals = self.coverage_history.get(self.current_dimension_id, [])
+            # 至少 2 人通过锚点或交叉覆盖表态
+            unique_sources = set()
+            for q in dim_quals:
+                parts = q.split(":")
+                unique_sources.add(parts[0])  # quality 值
+            if len(unique_sources) >= 2:
+                return True, (
+                    f"参与者已表态但缺乏实质性交锋"
+                    f"（互动密度 {interaction_density:.2f}）"
+                )
+
         return False, ""
 
     def switch_to_next(self, round_num: int) -> str | None:
@@ -96,17 +117,26 @@ class DimensionState:
         执行维度切换。支持非线性导航：
 
         优先级：
-        1. 选择 coverage 最低的未充分覆盖维度（而非简单 +1）
-        2. 如果所有维度都已充分覆盖，按原始序列推进
-        3. 如果所有维度都已覆盖，返回 None
+        1. 选择有 cross_pollination 记录的未覆盖维度（已预热，讨论更自然）
+        2. 选择 coverage 最低的未充分覆盖维度
+        3. 如果所有维度都已充分覆盖，按原始序列推进
+        4. 如果所有维度都已覆盖，返回 None
         """
         uncovered = self.get_uncovered_dimensions()
         if uncovered:
-            # 选择第一个未充分覆盖的维度（可扩展为优先级排序）
-            next_dim = uncovered[0]
+            # 优先选择有 cross_pollination 记录的维度（已预热）
+            warmed = []
+            for dim_id in uncovered:
+                quals = self.coverage_history.get(dim_id, [])
+                if any("cross_pollination" in q for q in quals):
+                    warmed.append(dim_id)
+            next_dim = warmed[0] if warmed else uncovered[0]
             if next_dim in self.dimension_sequence:
                 self.current_index = self.dimension_sequence.index(next_dim)
-            logger.info(f"[DimensionState] 非线性切换到未覆盖维度: {next_dim}")
+            logger.info(
+                f"[DimensionState] 非线性切换到维度: {next_dim}"
+                + ("（已预热）" if next_dim in warmed else "")
+            )
         elif self.current_index + 1 < len(self.dimension_sequence):
             # 所有维度都有覆盖，按序列推进
             self.current_index += 1
@@ -120,18 +150,40 @@ class DimensionState:
         self.consecutive_low_coverage = 0
         return self.current_dimension_id
 
-    def record_coverage(self, dim_id: str, quality: str) -> None:
-        """记录维度覆盖质量（由记录员分析结果驱动）。"""
+    def record_coverage(self, dim_id: str, quality: str, source: str = "direct") -> None:
+        """记录维度覆盖质量（由记录员分析结果驱动）。
+
+        Args:
+            dim_id: 维度 ID
+            quality: 覆盖质量 ("deep", "surface", "ignored", "token")
+            source: 覆盖来源 ("direct" = 当前维度锚点回应, "cross_pollination" = 其他维度讨论中触及)
+        """
         if dim_id not in self.coverage_history:
             self.coverage_history[dim_id] = []
-        self.coverage_history[dim_id].append(quality)
+        self.coverage_history[dim_id].append(f"{quality}:{source}")
+
+    def _parse_quality(self, entry: str) -> str:
+        """解析 "quality:source" 格式，返回有效质量值。
+
+        cross_pollination 等同于 surface（不算充分覆盖，但不算空白）。
+        """
+        parts = entry.split(":")
+        quality = parts[0]
+        source = parts[1] if len(parts) > 1 else "direct"
+        if source == "cross_pollination":
+            return "surface"  # 交叉覆盖等同于 surface
+        return quality
 
     def get_uncovered_dimensions(self) -> list[str]:
         """获取未充分覆盖的维度列表。"""
         uncovered = []
         for dim_id in self.dimension_sequence:
             qualities = self.coverage_history.get(dim_id, [])
-            if not qualities or all(q in ("ignored", "token") for q in qualities[-2:]):
+            if not qualities:
+                uncovered.append(dim_id)
+                continue
+            effective = [self._parse_quality(q) for q in qualities[-2:]]
+            if all(q in ("ignored", "token") for q in effective):
                 uncovered.append(dim_id)
         return uncovered
 
@@ -139,15 +191,21 @@ class DimensionState:
         """当前维度是否已充分覆盖。"""
         dim_id = self.current_dimension_id
         qualities = self.coverage_history.get(dim_id, [])
-        return bool(qualities) and any(q in ("deep", "surface") for q in qualities[-2:])
+        return bool(qualities) and any(
+            self._parse_quality(q) in ("deep", "surface") for q in qualities[-2:]
+        )
 
     def get_pacing_info(self) -> dict:
         """获取维度进度信息（用于日志和 prompt 注入）。"""
+        # 清理 coverage_history 格式，只暴露 quality 值
+        clean_history = {}
+        for dim_id, entries in self.coverage_history.items():
+            clean_history[dim_id] = [self._parse_quality(e) for e in entries]
         return {
             "current_dimension_id": self.current_dimension_id,
             "current_dimension_label": self.current_dimension.label,
             "dim_round_count": self.dim_round_count,
             "max_rounds_per_dim": self.max_rounds_per_dim,
             "uncovered_count": len(self.get_uncovered_dimensions()),
-            "coverage_history": dict(self.coverage_history),
+            "coverage_history": clean_history,
         }

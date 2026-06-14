@@ -59,11 +59,16 @@ class WhiteboardConfig:
     compression_threshold_chars: int = 800
     cold_storage_ttl: int = 4
     sections: list[str] = field(default_factory=lambda: [
-        "current_focus", "discussion_phase", "current_topic",
-        "consensus", "disagreements", "backlog",
-        "surprises", "agenda_trace", "active_concepts",
-        "search_materials", "concept_load", "dimension_map",
+        "current_focus", "discussion_phase",
+        "consensus", "disagreements",
+        "surprises", "active_concepts",
+        "search_materials", "concept_load",
     ])
+    # v2 已移除的板块（保留数据兼容，不再初始化）：
+    # "current_topic"  — 合并到 current_focus
+    # "backlog"        — 合并到议程图
+    # "agenda_trace"   — 被议程图替代
+    # "dimension_map"  — 被议程图替代
 
 
 @dataclass
@@ -181,6 +186,30 @@ class MonitorConfig:
 
 
 @dataclass
+class AgendaConfig:
+    max_rounds_per_node: int = 4           # 每个问题节点最多讨论轮数
+    exploration_strategy: str = "adaptive" # breadth / depth / adaptive
+    allow_dynamic_nodes: bool = True       # 是否允许讨论中添加新问题节点
+    max_dynamic_nodes: int = 5             # 动态添加的节点上限
+    speeches_since_novel_threshold: int = 3  # 连续N轮无新观点视为枯竭
+    min_rounds_before_switch: int = 2      # 至少讨论N轮才允许切换
+
+
+@dataclass
+class SoulConfig:
+    layered_loading: bool = True           # 是否启用分层加载
+    max_cognitive_tools: int = 2           # 微模块最多选择的工具数
+
+
+@dataclass
+class MemoryInjectionConfig:
+    enabled: bool = True                   # 是否启用立场+挑战+节点注入
+    max_tokens: int = 400                  # 记忆注入的总 token 上限
+    max_stances: int = 3                   # 最多注入的立场条目数
+    max_challenges: int = 2                # 最多注入的未回应挑战数
+
+
+@dataclass
 class SalonConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     discussion: DiscussionConfig = field(default_factory=DiscussionConfig)
@@ -192,6 +221,9 @@ class SalonConfig:
     logging: LoggingConfig = field(default_factory=LoggingConfig)
     monitor: MonitorConfig = field(default_factory=MonitorConfig)
     search: SearchConfig = field(default_factory=SearchConfig)
+    agenda: AgendaConfig = field(default_factory=AgendaConfig)
+    soul: SoulConfig = field(default_factory=SoulConfig)
+    memory_injection: MemoryInjectionConfig = field(default_factory=MemoryInjectionConfig)
     config_dir: str = "config"
 
 
@@ -308,10 +340,26 @@ def _build_config_from_dict(data: dict[str, Any]) -> SalonConfig:
         max_queries_per_intent=search_raw.get("max_queries_per_intent", _search_defaults.max_queries_per_intent),
     )
 
+    # 议程图配置
+    _agenda_defaults = AgendaConfig()
+    agenda_raw = data.get("agenda", {})
+    agenda = AgendaConfig(**{k: agenda_raw.get(k, v) for k, v in _agenda_defaults.__dict__.items()})
+
+    # Soul 加载配置
+    _soul_defaults = SoulConfig()
+    soul_raw = data.get("soul", {})
+    soul = SoulConfig(**{k: soul_raw.get(k, v) for k, v in _soul_defaults.__dict__.items()})
+
+    # 记忆注入配置
+    _mi_defaults = MemoryInjectionConfig()
+    mi_raw = data.get("memory_injection", {})
+    memory_injection = MemoryInjectionConfig(**{k: mi_raw.get(k, v) for k, v in _mi_defaults.__dict__.items()})
+
     return SalonConfig(
         llm=llm, discussion=discussion,
         memory=memory, context=context, human=human, output=output,
         storage=storage, logging=logging_cfg, monitor=monitor, search=search,
+        agenda=agenda, soul=soul, memory_injection=memory_injection,
     )
 
 

@@ -171,3 +171,98 @@ class ConversationStream:
         if not regular:
             return 0
         return regular[-1].round
+
+
+# ---------------------------------------------------------------------------
+# 问题集（Question Episode）—— v2 新增
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class EpisodeOutcome:
+    """问题集的结果——由记录员在问题切换时提取。"""
+    positions_emerged: list[str] = field(default_factory=list)  # 涌现的立场
+    unresolved_tension: str = ""                                # 未解决的张力
+    coverage_quality: str = "unknown"                           # deep/surface/touched
+
+
+@dataclass
+class QuestionEpisode:
+    """问题集——一个语义完整的讨论单元。"""
+    question_id: str               # 关联的议程图节点 ID
+    question: str                  # 问题文本
+    intent: str                    # 讨论意图
+    speech_ids: list[str] = field(default_factory=list)  # 发言 ID 列表
+    outcome: EpisodeOutcome | None = None
+    start_round: int = 0
+    end_round: int = 0
+
+
+class EpisodeTracker:
+    """追踪发言与问题集的映射关系。"""
+
+    def __init__(self):
+        self.episodes: dict[str, QuestionEpisode] = {}
+        self.speech_mapping: dict[str, tuple[str, list[str]]] = {}
+        # speech_id -> (primary_episode_id, [cross_reference_ids])
+        self._current_episode_id: str | None = None
+
+    def create_episode(
+        self,
+        question_id: str,
+        question: str,
+        intent: str,
+        start_round: int = 0,
+    ) -> QuestionEpisode:
+        """创建新的问题集。"""
+        episode = QuestionEpisode(
+            question_id=question_id,
+            question=question,
+            intent=intent,
+            start_round=start_round,
+        )
+        self.episodes[question_id] = episode
+        self._current_episode_id = question_id
+        return episode
+
+    def get_current_episode(self) -> QuestionEpisode | None:
+        """获取当前活跃问题集。"""
+        if self._current_episode_id:
+            return self.episodes.get(self._current_episode_id)
+        return None
+
+    def map_speech(
+        self,
+        speech_id: str,
+        primary_episode: str,
+        cross_references: list[str] | None = None,
+    ) -> None:
+        """记录员标注发言归属。"""
+        self.speech_mapping[speech_id] = (
+            primary_episode,
+            cross_references or [],
+        )
+        # 同时加入对应问题集的 speech_ids
+        if primary_episode in self.episodes:
+            self.episodes[primary_episode].speech_ids.append(speech_id)
+
+    def close_episode(self, question_id: str, end_round: int, outcome: EpisodeOutcome | None = None) -> None:
+        """关闭问题集。"""
+        if question_id in self.episodes:
+            self.episodes[question_id].end_round = end_round
+            if outcome:
+                self.episodes[question_id].outcome = outcome
+            if self._current_episode_id == question_id:
+                self._current_episode_id = None
+
+    def get_episode_speeches(self, question_id: str, stream: ConversationStream) -> list[Message]:
+        """获取某个问题集的所有发言。"""
+        episode = self.episodes.get(question_id)
+        if not episode:
+            return []
+        speech_set = set(episode.speech_ids)
+        return [m for m in stream.messages if m.id in speech_set]
+
+    def get_speech_episode(self, speech_id: str) -> tuple[str, list[str]] | None:
+        """获取发言的归属问题集。"""
+        return self.speech_mapping.get(speech_id)

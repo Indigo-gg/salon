@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+from enum import Enum
 from typing import TYPE_CHECKING, Generator
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.agents.soul import Soul
 from src.config import SalonConfig
@@ -22,13 +23,73 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class DialoguePosition(str, Enum):
+    """对话位置——角色在当前讨论中的位置状态。"""
+    FIRST = "first"      # 本话题/节点首次发言
+    NAMED = "named"      # 被点名/被提及后回应
+    FOLLOW = "follow"    # 主动跟进当前讨论
+    REJOIN = "rejoin"    # 沉默多轮后重新加入
+
+
+def compute_dialogue_position(
+    agent_id: str,
+    agent_name: str,
+    recent_messages: list['Message'],
+    rounds_since_spoke: int = 0,
+) -> DialoguePosition:
+    """根据对话历史计算角色的对话位置。纯代码，不需要 LLM。"""
+    # 检查最近 3 条消息中是否被提及
+    for msg in recent_messages[-3:]:
+        if agent_name in msg.mentions:
+            return DialoguePosition.NAMED
+
+    # 检查是否沉默多轮（3 轮以上没发言）
+    if rounds_since_spoke >= 3:
+        return DialoguePosition.REJOIN
+
+    return DialoguePosition.FOLLOW
+
+
+def compute_rhetorical_intent(
+    speech_type: str,
+    dialogue_position: DialoguePosition,
+    strategist_intent: str | None = None,
+) -> str:
+    """基于代码规则推导修辞意图。角色可以在 HandSignal 中覆盖。"""
+    if speech_type == "Dissent":
+        if dialogue_position == DialoguePosition.NAMED:
+            return "unsettle"
+        return "deconstruct"
+
+    if speech_type == "Thesis":
+        if strategist_intent == "establish":
+            return "crystallize"
+        return "ground"
+
+    if speech_type == "Extend":
+        return "bridge"
+
+    if speech_type == "Ask":
+        if dialogue_position == DialoguePosition.REJOIN:
+            return "invite"
+        return "unsettle"
+
+    if speech_type == "Concede":
+        return "crystallize"
+
+    if speech_type == "New_Angle":
+        return "ground"
+
+    return "invite"
+
+
 class SpeechOutput(BaseModel):
     review: str | None = Field(default=None, description="信息咀嚼：客观梳理对话流，盘点他人观点。")
     thought: str | None = Field(default=None, description="逻辑推演：作为角色的内在思考过程（CoT）。你的世界观如何处理这些信息？你打算如何表达才能让听众直接听懂？")
     speech: str = Field(description="正式开口：你最终公开发表的发言内容。直接回应对方的论证，不要使用礼貌性垫词。")
     speech_type: str = Field(
         description="你的发言类型，必须与你的意图一致",
-        json_schema_extra={"enum": ["Extend", "Dissent", "New_Angle", "Clarify", "Ask", "Pass"]},
+        json_schema_extra={"enum": ["Thesis", "Dissent", "Extend", "New_Angle", "Concede", "Ask", "Pass"]},
     )
     mentions: list[str] = Field(
         default_factory=list,
@@ -44,6 +105,38 @@ class SpeechOutput(BaseModel):
         description="你对上一轮发言者核心论点的理解。用一句不包含隐喻的直白话概括，格式：'发言者名: 论点概括'。"
         "如果对方的发言你无法用直白语言复述（只能用比喻），说明你没有理解，留空并在 thought 中说明。"
     )
+    stance_update: str | None = Field(
+        default=None,
+        description="你在当前问题上的立场，一句话。如果你之前表达过立场但现在修正了，也请说明。"
+        "当 speech_type 为 Thesis/Dissent/Concede 时必须填写。"
+    )
+    stance_confidence: str = Field(
+        default="tentative",
+        description="你对这个立场的确信程度",
+        json_schema_extra={"enum": ["strong", "tentative", "conflicted"]},
+    )
+    target_claim: str | None = Field(
+        default=None,
+        description="你反驳的具体论点是什么，一句话概括。仅在 Dissent 类型时填写。"
+        "格式：'发言者名: 论点概括'。"
+    )
+
+    @model_validator(mode="after")
+    def validate_conditional_required(self) -> "SpeechOutput":
+        """条件必填验证：Thesis/Dissent/Concede 时 stance_update 必须填写。
+
+        采用 warning + 自动填充策略（而非 raise ValueError），原因：
+        - LLM 输出不符合 schema 的情况经常发生，raise 会触发 _extract_speech_from_error fallback
+        - fallback 会丢失原始 speech_type，退化为 Extend，导致立场追踪系统产生缺失数据
+        - 自动填充默认值比完全丢失更好
+        """
+        if self.speech_type in ("Thesis", "Dissent", "Concede") and not self.stance_update:
+            logger.warning(f"speech_type={self.speech_type} 但 stance_update 为空，自动填充")
+            object.__setattr__(self, "stance_update", "（未明确表达）")
+        if self.speech_type == "Dissent" and not self.target_claim:
+            logger.warning(f"speech_type=Dissent 但 target_claim 为空，自动填充")
+            object.__setattr__(self, "target_claim", "（未指明具体论点）")
+        return self
 
 
 
@@ -78,7 +171,7 @@ class HandSignal(BaseModel):
     direction: str = Field(
         default="extend",
         description="One word: what I intend to do",
-        json_schema_extra={"enum": ["challenge", "extend", "new_angle", "clarify", "summarize", "pass"]},
+        json_schema_extra={"enum": ["thesis", "challenge", "extend", "new_angle", "concede", "ask", "summarize", "pass"]},
     )
     search_queries: list[str] = Field(
         default_factory=list,
@@ -86,15 +179,38 @@ class HandSignal(BaseModel):
         "在这里填写搜索关键词。例如：['fMRI default mode network meditation study', '细胞更新周期 研究']。"
         "不要用模糊记忆代替真实引用——如果不确定具体来源，就搜索。不需要搜索时留空。"
     )
+    scene_context: str = Field(
+        default="",
+        description="你对当前讨论场景的判断，用于加载合适的思维策略。可选值："
+        "'abstract'（讨论偏抽象/理论）、'evidence'（涉及数据/证据）、'emotional'（涉及情感/体验）、"
+        "'home_ground'（在你的专业领域内）、'away_ground'（不在你的专业领域）、"
+        "'convergence'（讨论即将收束）。如果没有特殊场景判断，留空。"
+    )
+    topic_resonance: str = Field(
+        default="neutral",
+        description="这个话题与你的核心关切的关系。"
+        "'high' = 在我的主场，我能深入贡献；"
+        "'neutral' = 可以用我的方法论来分析；"
+        "'low' = 远离我的关切，但我可以找锚点。",
+        json_schema_extra={"enum": ["high", "neutral", "low"]},
+    )
+    rhetorical_intent: str | None = Field(
+        default=None,
+        description="你这一轮的修辞目标。留空则系统自动推导。"
+        "只有当你认为自动推导不准确时才填写。",
+        json_schema_extra={"enum": ["deconstruct", "invite", "ground", "bridge", "unsettle", "crystallize"]},
+    )
 
     @property
     def intent_type(self) -> str:
         """向后兼容旧代码：将 direction 映射回 intent_type 枚举值。"""
         _map = {
+            "thesis": "Thesis",
             "challenge": "Dissent",
             "extend": "Extend",
             "new_angle": "New_Angle",
-            "clarify": "Clarify",
+            "concede": "Concede",
+            "ask": "Ask",
             "summarize": "Ask",
             "pass": "Pass",
         }
@@ -174,11 +290,30 @@ class BaseAgent:
                 target=None,
             )
 
-    def speak(self, context: DiscussionContext, llm: LLMClient, round_info: str = "", tools: ToolRegistry | None = None, emit_event: callable | None = None) -> SpeechOutput:
+    def speak(
+        self,
+        context: DiscussionContext,
+        llm: LLMClient,
+        round_info: str = "",
+        tools: ToolRegistry | None = None,
+        emit_event: callable | None = None,
+        discussion_intent: str = "",
+        speech_type_hint: str = "",
+        scene_context: str = "",
+        dialogue_position: str = "",
+        energy: str = "",
+        rhetorical_intent: str | None = None,
+    ) -> SpeechOutput:
         """发言。如果传入了 tools，支持工作循环中的工具调用。
 
         Args:
             emit_event: 可选的事件回调，用于在工具调用过程中推送 SSE 事件到前端。
+            discussion_intent: 讨论意图（来自战略家），用于分层 Soul 的 Layer 2 修饰加载。
+            speech_type_hint: 发言类型提示（来自 HandSignal.direction 的映射），用于微模块选择。
+            scene_context: 场景上下文，用于 Layer 2 修饰加载。
+            dialogue_position: 对话位置（first/named/follow/rejoin），用于微模块选择。
+            energy: 能量状态（high/medium/low），用于语气选择。
+            rhetorical_intent: 修辞意图，用于工具选择。留空则由代码推导。
         """
 
         action = (
@@ -187,9 +322,31 @@ class BaseAgent:
             f"请围绕这个主题发言，回应其他参与者的观点。"
         )
 
+        # 分层 Soul：使用 build_prompt() 加载微模块
+        if self.soul.is_layered:
+            # 如果角色没有指定 rhetorical_intent，用代码规则推导
+            effective_intent = rhetorical_intent
+            if not effective_intent and speech_type_hint:
+                effective_intent = compute_rhetorical_intent(
+                    speech_type_hint,
+                    DialoguePosition(dialogue_position) if dialogue_position else DialoguePosition.FOLLOW,
+                    discussion_intent or None,
+                )
+
+            soul_text = self.soul.build_prompt(
+                speech_type=speech_type_hint or None,
+                scene_context=scene_context or None,
+                discussion_intent=discussion_intent or None,
+                dialogue_position=dialogue_position or None,
+                energy=energy or None,
+                rhetorical_intent=effective_intent,
+            )
+        else:
+            soul_text = self.soul.get_full_prompt()
+
         messages = build_speak_prompt(
             agent_name=self.name,
-            soul_text=self.soul.get_full_prompt(),
+            soul_text=soul_text,
             topic=context.topic,
             whiteboard=context.whiteboard_brief,
             archive=context.archive_text,
@@ -310,6 +467,12 @@ class BaseAgent:
         context: DiscussionContext,
         llm: LLMClient,
         round_info: str = "",
+        discussion_intent: str = "",
+        speech_type_hint: str = "",
+        scene_context: str = "",
+        dialogue_position: str = "",
+        energy: str = "",
+        rhetorical_intent: str | None = None,
     ) -> Generator[str, None, None]:
         """流式发言：逐块 yield 纯文本发言内容。
 
@@ -324,9 +487,30 @@ class BaseAgent:
             f"自然、直接地表达，不要跑题。"
         )
 
+        # 分层 Soul：使用 build_prompt() 加载微模块
+        if self.soul.is_layered:
+            effective_intent = rhetorical_intent
+            if not effective_intent and speech_type_hint:
+                effective_intent = compute_rhetorical_intent(
+                    speech_type_hint,
+                    DialoguePosition(dialogue_position) if dialogue_position else DialoguePosition.FOLLOW,
+                    discussion_intent or None,
+                )
+
+            soul_text = self.soul.build_prompt(
+                speech_type=speech_type_hint or None,
+                scene_context=scene_context or None,
+                discussion_intent=discussion_intent or None,
+                dialogue_position=dialogue_position or None,
+                energy=energy or None,
+                rhetorical_intent=effective_intent,
+            )
+        else:
+            soul_text = self.soul.get_full_prompt()
+
         messages = build_stream_speak_prompt(
             agent_name=self.name,
-            soul_text=self.soul.get_full_prompt(),
+            soul_text=soul_text,
             topic=context.topic,
             whiteboard=context.whiteboard_brief,
             archive=context.archive_text,

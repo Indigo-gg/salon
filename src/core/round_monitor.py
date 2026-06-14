@@ -393,15 +393,17 @@ class ReadabilitySignal(SignalSource):
         # 综合得分：三个维度归一化后加权平均
         # abstract_ratio 已经是 0-1
         # long_sentence_ratio 已经是 0-1
-        # entropy 归一化到 0-1（中文文本熵通常在 3-7 之间）
-        norm_entropy = min(1.0, max(0.0, (entropy - 3.0) / 4.0))
+        # entropy 归一化到 0-1（使用配置阈值作为归一化上界）
+        cfg = round_monitor.config
+        entropy_range = max(cfg.readability_entropy_threshold - 3.0, 1.0)
+        norm_entropy = min(1.0, max(0.0, (entropy - 3.0) / entropy_range))
         readability_score = 0.4 * abstract_ratio + 0.3 * long_sentence_ratio + 0.3 * norm_entropy
 
-        # 连续高不可读计数
+        # 连续高不可读计数（使用配置的抽象占比阈值作为综合得分的判定线）
         round_monitor._readability_history.append(readability_score)
         count = 0
         for r in reversed(round_monitor._readability_history):
-            if r >= 0.6:  # 高不可读阈值
+            if r >= cfg.readability_abstract_threshold:
                 count += 1
             else:
                 break

@@ -385,7 +385,7 @@ closing_window = max(2, min(5, ceil(sqrt(max_rounds))))
 **第3层**：唯一的硬规则 — 连续沉默保护。阈值动态计算，目标是纯随机下触发概率 < 0.5%：
 
 ```
-threshold = max(4, ceil(log(0.005) / log(1 - max_speakers/participants)))
+threshold = max(4, ceil(log(0.005) / log(1 - min_speakers/participants)))
 ```
 
 | 参与者 | 每轮选几人 | 阈值 |
