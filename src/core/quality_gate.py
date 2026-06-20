@@ -18,6 +18,9 @@ from typing import TYPE_CHECKING
 from src.models import AnchorCoverageCheck
 
 if TYPE_CHECKING:
+    from src.agents.moderator import CompassSignal
+
+if TYPE_CHECKING:
     from src.agents.strategist import DiscussionRoadmap, StrategyOutput
     from src.config import SalonConfig
     from src.core.dimension_state import DimensionState
@@ -37,10 +40,12 @@ class QualityGate:
         coverage: AnchorCoverageCheck,
         novelty_score: float,
         dim_round_count: int,
+        compass: 'CompassSignal | None' = None,
     ) -> AnchorCoverageCheck:
         """代码级锚点回应质量验证——交叉检查 LLM 判断。
 
         使用配置中的 novelty_low_threshold，而非硬编码阈值。
+        新增：罗盘信号交叉验证。
         """
         # 如果 LLM 说"深入回应"但新颖度很低，可能判断有误
         if coverage.quality == "deep" and novelty_score < self.novelty_low_threshold:
@@ -55,9 +60,26 @@ class QualityGate:
             logger.warning("[QualityGate] 维度第1轮就被判 ignored，标记为 unknown")
             coverage.quality = "unknown"
 
+        # 罗盘交叉验证
+        if compass:
+            # 战略家说"deep"但主持人说 alignment 低 → 降级
+            if coverage.quality == "deep" and compass.alignment < 0.4:
+                logger.warning(
+                    f"[QualityGate] LLM 判断 deep 但 compass.alignment={compass.alignment:.2f} < 0.4，降级为 surface"
+                )
+                coverage.quality = "surface"
+
+            # cross_talk 低且战略家没建议升级 → 强制升级
+            if compass.cross_talk < 0.3 and not coverage.needs_escalation:
+                logger.warning(
+                    f"[QualityGate] compass.cross_talk={compass.cross_talk:.2f} < 0.3，强制 escalation"
+                )
+                coverage.needs_escalation = True
+
         # 重新计算 needs_escalation
         coverage.needs_escalation = (
-            coverage.quality in ("ignored", "token")
+            coverage.needs_escalation
+            or coverage.quality in ("ignored", "token")
             or (coverage.quality == "surface" and dim_round_count >= 3)
         )
 
@@ -121,11 +143,12 @@ class QualityGate:
         output: StrategyOutput,
         dimension_state: DimensionState | None = None,
         scheduling_state: SchedulingState | None = None,
+        compass: 'CompassSignal | None' = None,
     ) -> StrategyOutput:
         """验证战略家输出的完整性。
 
         当前主要做 anchor_coverage 的交叉验证。
-        后续可扩展为更全面的验证。
+        新增：罗盘信号交叉验证。
         """
         if output.anchor_coverage and dimension_state:
             novelty = scheduling_state.get_latest_novelty() if scheduling_state else 0.5
@@ -133,5 +156,6 @@ class QualityGate:
                 output.anchor_coverage,
                 novelty_score=novelty,
                 dim_round_count=dimension_state.dim_round_count,
+                compass=compass,
             )
         return output

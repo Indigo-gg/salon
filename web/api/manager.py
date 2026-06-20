@@ -15,6 +15,7 @@ from src.agents.base import BaseAgent, SpeechOutput, SpeakIntent
 from src.agents.moderator import ModeratorAgent
 from src.agents.participant import ParticipantAgent
 from src.agents.scribe import ScribeAgent
+from src.agents.soul import parse_soul_title
 from src.config import SalonConfig, load_config
 from src.core.context_manager import ContextManager
 from src.core.modes import ModeContext, ModeFactory, WebCommandSource
@@ -50,16 +51,31 @@ def _load_name_to_id() -> dict[str, str]:
                 continue
 
     if SOULS_DIR.exists():
+        # 1. Flat .md files (legacy)
         for f in SOULS_DIR.glob("*.md"):
             agent_id = f.stem
             if agent_id in mapping.values():
                 continue
             try:
                 text = f.read_text(encoding="utf-8")
-                title_match = re.search(r"^#\s+(.+?)(?:\s*[—–-]\s*(.+))?$", text, re.MULTILINE)
-                name = title_match.group(2).strip() if title_match and title_match.group(2) else (
-                    title_match.group(1).strip() if title_match else agent_id
-                )
+                _, name = parse_soul_title(text)
+                mapping[name] = agent_id
+            except Exception:
+                continue
+
+        # 2. Layered directories (core.md + strategies/ + modifiers/)
+        for d in SOULS_DIR.iterdir():
+            if not d.is_dir():
+                continue
+            agent_id = d.name
+            if agent_id in mapping.values():
+                continue
+            core_path = d / "core.md"
+            if not core_path.exists():
+                continue
+            try:
+                text = core_path.read_text(encoding="utf-8")
+                _, name = parse_soul_title(text)
                 mapping[name] = agent_id
             except Exception:
                 continue
@@ -73,12 +89,20 @@ def _load_name_to_id() -> dict[str, str]:
     return mapping
 
 
-_NAME_TO_ID = _load_name_to_id()
+_NAME_TO_ID: dict[str, str] | None = None
+
+
+def _get_name_to_id() -> dict[str, str]:
+    """Lazy-load name→id mapping (首次调用时加载，之后缓存）。"""
+    global _NAME_TO_ID
+    if _NAME_TO_ID is None:
+        _NAME_TO_ID = _load_name_to_id()
+    return _NAME_TO_ID
 
 
 def _resolve_agent_id(name: str) -> str:
     """Resolve Chinese name or agent ID to agent ID."""
-    return _NAME_TO_ID.get(name, name)
+    return _get_name_to_id().get(name, name)
 
 
 class WebOrchestrator:
@@ -231,6 +255,7 @@ class WebOrchestrator:
             search_tool = WebSearchTool(
                 api_key=self.config.search.api_key,
                 max_results=self.config.search.max_results,
+                proxy=self.config.search.proxy,
             )
             self._ctx.tool_registry = ToolRegistry()
             self._ctx.tool_registry.register(SearchTool(search_tool))
@@ -454,13 +479,21 @@ class WebOrchestrator:
             aid = _resolve_agent_id(raw_id)
             if aid in ("moderator", "scribe"):
                 continue
-            soul_path = souls_dir / f"{aid}.md"
-            if not soul_path.exists():
-                logger.warning(f"Soul file not found for {aid}, skipping")
+
+            # 优先使用分层目录格式（core.md + strategies/ + modifiers/）
+            soul_dir = souls_dir / aid
+            soul_file = souls_dir / f"{aid}.md"
+
+            if soul_dir.is_dir() and (soul_dir / "core.md").exists():
+                soul_path = str(soul_dir)
+            elif soul_file.exists():
+                soul_path = str(soul_file)
+            else:
+                logger.warning(f"Soul not found for {aid} (checked {soul_dir}/ and {soul_file}), skipping")
                 continue
-            
+
             try:
-                agent = ParticipantAgent(aid, str(soul_path), self.config)
+                agent = ParticipantAgent(aid, soul_path, self.config)
                 self.participants.append(agent)
             except Exception as e:
                 logger.error(f"Failed to load soul {aid}: {e}")
@@ -502,13 +535,13 @@ class WebOrchestrator:
 
             self._maybe_summarize()
 
-            # 每轮结束后持久化白板（JSON），防止崩溃丢失
+            # 每轮结束后持久化白板（JSON）和 token 用量，防止崩溃丢失
             self._persist_whiteboard()
+            self._save_token_usage()
 
-            # Periodic full checkpoint every 5 rounds (JSON + Markdown + metadata + token_usage)
+            # Periodic full checkpoint every 5 rounds (JSON + Markdown + metadata)
             if ctx.round_num > 0 and ctx.round_num % 5 == 0:
                 self._save_checkpoint()
-                self._save_token_usage()
 
             self._update_metadata()
 
@@ -1293,6 +1326,12 @@ class WebOrchestrator:
             if session_dir:
                 self.memory.whiteboard.save_to_file(str(session_dir / "whiteboard.json"))
                 self.memory.whiteboard.save_to_markdown(str(session_dir / "whiteboard.md"))
+
+            # 持久化议程图
+            session_ctrl = getattr(self._ctx, 'session_ctrl', None)
+            if session_ctrl and session_ctrl.agenda_graph:
+                session_ctrl.agenda_graph.save_to_file(str(session_dir / "agenda_graph.yaml"))
+                logger.info("[Manager] 议程图已保存")
 
         self.state = SessionState.FINISHED
         if self.session_manager:

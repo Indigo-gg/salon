@@ -40,7 +40,6 @@ class DiscussionConfig:
     max_speech_chars: int = 1000
     min_speech_chars: int = 50
     default_participant_count: int = 3
-    topic_exhaustion_check_interval: int = 5
     max_rounds_per_dimension: int = 8  # 每维度最大讨论轮次（硬截断）
 
 
@@ -63,6 +62,7 @@ class WhiteboardConfig:
         "consensus", "disagreements",
         "surprises", "active_concepts",
         "search_materials", "concept_load",
+        "strategist_state",
     ])
     # v2 已移除的板块（保留数据兼容，不再初始化）：
     # "current_topic"  — 合并到 current_focus
@@ -88,6 +88,7 @@ class SearchConfig:
     api_key: str = ""                                  # Tavily API Key（也可从环境变量 TAVILY_API_KEY 读取）
     max_results: int = 3                               # 每次搜索返回的最大结果数
     max_queries_per_intent: int = 2                    # 每个意图最多搜索几次
+    proxy: str = ""                                    # 代理地址（如 http://127.0.0.1:7890），留空则读取环境变量 HTTP_PROXY/HTTPS_PROXY
 
 
 @dataclass
@@ -210,6 +211,14 @@ class MemoryInjectionConfig:
 
 
 @dataclass
+class NarrativeArcConfig:
+    opening_ratio: float = 0.30        # 破题阶段占比
+    contention_ratio: float = 0.75     # 展开/交锋截止占比
+    deviation_warning_threshold: int = 2  # 连续偏离几轮后注入警告
+    min_rounds_for_arc: int = 3        # 维度最大轮次低于此值时跳过弧线控制
+
+
+@dataclass
 class SalonConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     discussion: DiscussionConfig = field(default_factory=DiscussionConfig)
@@ -224,6 +233,7 @@ class SalonConfig:
     agenda: AgendaConfig = field(default_factory=AgendaConfig)
     soul: SoulConfig = field(default_factory=SoulConfig)
     memory_injection: MemoryInjectionConfig = field(default_factory=MemoryInjectionConfig)
+    narrative_arc: NarrativeArcConfig = field(default_factory=NarrativeArcConfig)
     config_dir: str = "config"
 
 
@@ -338,6 +348,7 @@ def _build_config_from_dict(data: dict[str, Any]) -> SalonConfig:
         api_key=search_raw.get("api_key", "") or os.environ.get("TAVILY_API_KEY", ""),
         max_results=search_raw.get("max_results", _search_defaults.max_results),
         max_queries_per_intent=search_raw.get("max_queries_per_intent", _search_defaults.max_queries_per_intent),
+        proxy=search_raw.get("proxy", "") or os.environ.get("HTTPS_PROXY", "") or os.environ.get("HTTP_PROXY", ""),
     )
 
     # 议程图配置
@@ -355,11 +366,17 @@ def _build_config_from_dict(data: dict[str, Any]) -> SalonConfig:
     mi_raw = data.get("memory_injection", {})
     memory_injection = MemoryInjectionConfig(**{k: mi_raw.get(k, v) for k, v in _mi_defaults.__dict__.items()})
 
+    # 叙事弧线配置
+    _na_defaults = NarrativeArcConfig()
+    na_raw = data.get("narrative_arc", {})
+    narrative_arc = NarrativeArcConfig(**{k: na_raw.get(k, v) for k, v in _na_defaults.__dict__.items()})
+
     return SalonConfig(
         llm=llm, discussion=discussion,
         memory=memory, context=context, human=human, output=output,
         storage=storage, logging=logging_cfg, monitor=monitor, search=search,
         agenda=agenda, soul=soul, memory_injection=memory_injection,
+        narrative_arc=narrative_arc,
     )
 
 

@@ -60,6 +60,21 @@ class RoundAnalysis(BaseModel):
         default_factory=dict,
         description="发言 ID -> [主归属问题节点 ID, ...交叉引用问题节点 ID]"
     )
+    # 讨论健康度指标
+    abstraction_drift: str = Field(
+        default="stable",
+        description="讨论的抽象层级变化趋势",
+        json_schema_extra={"enum": ["ascending", "stable", "descending"]},
+    )
+    repetition_flag: bool = Field(
+        default=False,
+        description="本轮核心论点是否与前一轮高度重叠",
+    )
+    topic_relevance: str = Field(
+        default="on_topic",
+        description="本轮讨论是否仍围绕原题核心关切",
+        json_schema_extra={"enum": ["on_topic", "tangent", "off_topic"]},
+    )
 
 
 class WhiteboardOperation(BaseModel):
@@ -259,10 +274,9 @@ class ScribeAgent(BaseAgent):
             soul_text=self.soul.get_full_prompt(),
             topic=context.topic,
             whiteboard=context.whiteboard_text,
-            archive=context.archive_text,
             summarized_history=context.summarized_history,
             recent_messages=context.recent_messages,
-            action_instruction=action,
+            current_question=action,
             language=self.config.discussion.language,
         )
         try:
@@ -306,10 +320,9 @@ class ScribeAgent(BaseAgent):
             soul_text=self.soul.get_full_prompt(),
             topic=context.topic,
             whiteboard=context.whiteboard_text,
-            archive=context.archive_text,
             summarized_history=context.summarized_history,
             recent_messages=context.recent_messages,
-            action_instruction=action,
+            current_question=action,
             language=language,
         )
         try:
@@ -358,6 +371,10 @@ class ScribeAgent(BaseAgent):
 3. 标记本轮触及了以下已知维度中的哪些（附证据，confidence 为 high 或 low）
 4. 一句话判断：当前讨论是否有收敛到某个狭窄方向的趋势
 {anchor_section}
+6. 立场一致性校验：
+   对于每个发言者，对比他们本轮声明的立场（stance_update 字段）与实际论证内容。
+   如果发现明显偏差（例如声明立场 A 但论证中实际支持 B），记录到 stance_inconsistencies。
+   注意：仅在偏差明显时记录，措辞差异不算不一致。
 
 已知维度列表：
 {dim_list}
@@ -366,6 +383,19 @@ class ScribeAgent(BaseAgent):
 - 判断讨论应该往哪个方向走
 - 评判哪个观点更好
 - 提出新的讨论问题
+
+7. 讨论健康度判断：
+   - abstraction_drift: 本轮讨论的抽象层级相比前一轮是上升（从细节中提炼原则）、
+     稳定还是下降（进一步深入细节）？
+     - "ascending": 角色们开始从具体案例中提炼一般性原则
+     - "stable": 抽象层级与前一轮类似
+     - "descending": 讨论进一步深入操作细节，离抽象原则更远
+   - repetition_flag: 本轮的核心论点是否与前一轮高度重叠？
+     如果超过半数发言者的核心主张与前一轮相同，设为 true。
+   - topic_relevance: 本轮讨论是否仍然围绕原题的核心关切？
+     - "on_topic": 紧扣原题
+     - "tangent": 偏离了原题但在相关领域
+     - "off_topic": 已经脱离原题
 
 去重规则：
 - 如果你发现的新角度与已知维度中的任何一个实质相同（只是措辞不同），

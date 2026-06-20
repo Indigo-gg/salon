@@ -31,15 +31,44 @@ class SearchResult:
 class WebSearchTool:
     """基于 Tavily API 的网络搜索工具。"""
 
-    def __init__(self, api_key: str, max_results: int = 3, timeout: float = 15.0):
+    def __init__(self, api_key: str, max_results: int = 3, timeout: float = 15.0, proxy: str = ""):
         self.api_key = api_key
         self.max_results = max_results
         self.timeout = timeout
+        self.proxy = self._normalize_proxy(proxy)
+
+    @staticmethod
+    def _normalize_proxy(proxy: str) -> str | None:
+        """规范化代理地址。支持只写端口号（如 '10808' → 'http://127.0.0.1:10808'）。"""
+        if not proxy:
+            return None
+        proxy = proxy.strip()
+        # 只写了端口号 → 自动补全
+        if proxy.isdigit():
+            return f"http://127.0.0.1:{proxy}"
+        # 缺少 scheme → 补上 http://
+        if not proxy.startswith(("http://", "https://", "socks5://")):
+            return f"http://{proxy}"
+        return proxy
+
+    def _make_client(self, async_client: bool = False):
+        """创建 httpx 客户端，自动处理代理配置。"""
+        kwargs = {"timeout": self.timeout}
+        if self.proxy:
+            kwargs["proxy"] = self.proxy
+            kwargs["trust_env"] = False  # 显式代理时不读系统代理
+        else:
+            # 不信任系统代理（Windows 注册表 WinINET 设置可能导致 SSL 超时）
+            # 如需走系统代理，请显式在配置中填写 proxy 地址
+            kwargs["trust_env"] = False
+        if async_client:
+            return httpx.AsyncClient(**kwargs)
+        return httpx.Client(**kwargs)
 
     def search_sync(self, query: str) -> list[SearchResult]:
         """同步搜索。返回 SearchResult 列表，失败时返回空列表。"""
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with self._make_client() as client:
                 resp = client.post(
                     TAVILY_API_URL,
                     json={
@@ -70,7 +99,7 @@ class WebSearchTool:
     async def search(self, query: str) -> list[SearchResult]:
         """异步搜索。返回 SearchResult 列表，失败时返回空列表。"""
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with self._make_client(async_client=True) as client:
                 resp = await client.post(
                     TAVILY_API_URL,
                     json={

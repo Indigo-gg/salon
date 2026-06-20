@@ -31,7 +31,48 @@ _SPEECH_TYPE_LABELS = {
     "question": "提问",
     # 向后兼容旧数据
     "Clarify": "澄清",
+    "strategy_decision": "战略决策",
 }
+
+
+_STRATEGY_KEYS = {
+    "moderator_notice": "场控通知",
+    "grounding_needed": "需资料支撑",
+    "preferred_agents": "推荐发言者",
+    "anchor_coverage": "覆盖锚点",
+    "current_question": "讨论问题",
+    "discussion_intent": "讨论意图",
+    "thinking_hints": "思考提示",
+    "agenda_updates": "议程更新",
+    "anchor_question": "抛出问题",
+    "cot_template": "思维链模板",
+}
+
+
+def _format_strategy_content(content: str, is_html: bool = False) -> str:
+    """格式化战略决策的 JSON 内容为易读文本或 HTML。"""
+    try:
+        data = json.loads(content)
+        parts = []
+        for k, v in data.items():
+            if v is not None and v != [] and v is not False and v != "":
+                label = _STRATEGY_KEYS.get(k, k)
+                if isinstance(v, list):
+                    v_str = ", ".join(str(x) for x in v)
+                else:
+                    v_str = str(v)
+                
+                if is_html:
+                    parts.append(f'<div><strong style="color:var(--gold)">{html.escape(label)}:</strong> {html.escape(v_str)}</div>')
+                else:
+                    parts.append(f"**{label}**: {v_str}")
+        
+        if is_html:
+            return f'<div style="background:rgba(0,0,0,0.1);padding:10px;border-radius:4px;font-size:13px;line-height:1.6;margin-top:4px;">{"".join(parts)}</div>'
+        else:
+            return "\n".join(parts)
+    except Exception:
+        return html.escape(content) if is_html else content
 
 
 def _load_messages(session_dir: str | Path) -> list[dict]:
@@ -98,7 +139,11 @@ def export_markdown(
             lines.append(f"> **📢 {name}**: {content}\n")
         else:
             lines.append(f"### {name} {role_tag}{mention_tag}\n")
-            lines.append(f"{content}\n")
+            if speech_type == "strategy_decision":
+                formatted_content = _format_strategy_content(content, is_html=False)
+                lines.append(f"{formatted_content}\n")
+            else:
+                lines.append(f"{content}\n")
 
             # 工具调用记录（可折叠）
             tool_calls = msg.get("metadata", {}).get("tool_calls", [])
@@ -267,7 +312,10 @@ def export_html(
 
         color = _ROLE_COLORS.get(role, _ROLE_COLORS["participant"])
         type_label = _SPEECH_TYPE_LABELS.get(speech_type, speech_type)
-        escaped_content = html.escape(content)
+        if speech_type == "strategy_decision":
+            escaped_content = _format_strategy_content(content, is_html=True)
+        else:
+            escaped_content = html.escape(content)
 
         if role == "system":
             body_parts.append(

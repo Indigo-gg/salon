@@ -61,6 +61,7 @@ class ConversationStream:
         self.messages: list[Message] = []
         self.summaries: list[Summary] = []
         self.summary_batch_size = config.summary_batch_size
+        self._total_summarized_count: int = 0  # 已总结消息的实际总数（compaction 不影响）
 
     def add_message(self, message: Message) -> None:
         self.messages.append(message)
@@ -147,7 +148,8 @@ class ConversationStream:
         last_round = regular[-1].round
         cutoff = last_round - max_rounds + 1
         old_messages = [m for m in regular if m.round < cutoff]
-        already_summarized = len(self.summaries) * self.summary_batch_size
+        # 使用实际已总结消息数（compaction 合并 summary 不影响此计数）
+        already_summarized = self._total_summarized_count
         unsummarized = old_messages[already_summarized:]
         if len(unsummarized) >= self.summary_batch_size:
             return unsummarized[:self.summary_batch_size]
@@ -155,6 +157,7 @@ class ConversationStream:
 
     def add_summary(self, text: str, from_round: int, to_round: int) -> None:
         self.summaries.append(Summary(text=text, from_round=from_round, to_round=to_round))
+        self._total_summarized_count += self.summary_batch_size
         # Compress old summaries when there are too many (>5), merge oldest 2 into 1
         if len(self.summaries) > 5:
             old = self.summaries[:2]

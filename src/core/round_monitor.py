@@ -49,10 +49,6 @@ class RoundSignals:
     # 概念信号
     orphaned_concepts: list[str] = field(default_factory=list)  # 3轮未引用的概念名
 
-    # 意图信号
-    consecutive_extend: int = 0           # 连续Extend意图的数量
-    intent_distribution: dict[str, int] = field(default_factory=dict)  # 最近5轮分布
-
     # 可读性信号（面向人类观众）
     readability_score: float = 0.0        # 综合可读性得分 0.0=通俗, 1.0=满屏黑话
     abstract_ratio: float = 0.0           # 抽象词汇占比
@@ -60,13 +56,16 @@ class RoundSignals:
     readability_entropy: float = 0.0      # 信息熵
     consecutive_high_readability: int = 0 # 连续高不可读轮次数
 
+    # 碎步循环信号
+    consecutive_same_question: int = 0    # current_question 连续未变的轮数
+
 
 # ---------------------------------------------------------------------------
 # 故事检测标记词
 # ---------------------------------------------------------------------------
 
 _STORY_MARKERS_ZH = [
-    "比如", "譬如", "想象一下", "想象一个", "有一个", "曾经", "记得",
+    "想象一下", "想象一个", "有一个", "曾经", "记得",
     "我认识", "我见过", "我听过", "故事", "案例", "场景",
     "有一次", "那一天", "几年前", "小时候", "昨天",
     "就像", "好比", "打个比方",
@@ -93,20 +92,33 @@ _ANCHOR_MARKERS_EN = [
 # 可读性检测：抽象词汇标记
 # ---------------------------------------------------------------------------
 
-# 4 字以上的典型学术/哲学抽象词汇（中文）
+# 典型学术/哲学抽象词汇（中文）
 _ABSTRACT_MARKERS_ZH = [
+    # 哲学流派
     "本体论", "认识论", "形而上学", "存在主义", "虚无主义",
     "现象学", "辩证法", "唯物主义", "唯心主义", "二元论",
     "一元论", "功利主义", "实用主义", "结构主义", "解构主义",
     "后现代", "现代性", "主体性", "客体性", "交互性",
+    # 哲学概念
     "超验", "先验", "内在性", "超越性", "偶然性",
     "必然性", "自由意志", "决定论", "兼容论", "因果律",
     "道德律", "绝对命令", "范畴", "理念", "精神",
     "自在之物", "物自体", "此在", "存在者", "存在",
+    # 社会科学
     "话语权", "意识形态", "上层建筑", "经济基础", "异化",
     "物化", "商品拜物教", "剩余价值", "生产关系", "生产力",
+    "阶级斗争", "历史唯物主义", "辩证唯物主义",
+    # 科学哲学
     "范式", "范式转换", "不可通约性", "科学革命", "常规科学",
     "涌现", "自组织", "复杂系统", "混沌理论", "熵增",
+    # 认知科学
+    "意向性", "意识流", "认知负荷", "工作记忆", "元认知",
+    "图式", "心理表征", "认知框架",
+    # 社会学
+    "社会资本", "文化资本", "符号暴力", "惯习", "场域",
+    "社会建构", "话语分析", "权力关系",
+    # 美学
+    "审美经验", "崇高", "审美判断", "艺术自律", "审美距离",
 ]
 
 # 4 字以上的典型学术/哲学抽象词汇（英文）
@@ -324,24 +336,11 @@ class IntentSignal(SignalSource):
         return "intent"
 
     def compute(self, round_num, recent_messages, topic, intent_types, round_monitor) -> dict:
+        # 意图信号已不再用于注入规则，只保留历史追踪供未来使用
         if intent_types:
             most_common = Counter(intent_types).most_common(1)[0][0]
             round_monitor._intent_history.append(most_common)
-
-        count = 0
-        for t in reversed(round_monitor._intent_history):
-            if t in ("Extend", "extend"):
-                count += 1
-            else:
-                break
-
-        recent = round_monitor._intent_history[-5:]
-        intent_distribution = dict(Counter(recent))
-
-        return {
-            "consecutive_extend": count,
-            "intent_distribution": intent_distribution,
-        }
+        return {}
 
 
 # ---------------------------------------------------------------------------
@@ -418,16 +417,13 @@ class ReadabilitySignal(SignalSource):
 
     def _calc_abstract_ratio(self, text: str) -> float:
         """计算抽象词汇占比。"""
-        # 中文：按字符长度 + 匹配抽象词表
+        # 中文：匹配抽象词表
         words = re.findall(r'[一-鿿]{2,}', text)
         if not words:
             return 0.0
         abstract_count = 0
         for w in words:
             if w in _ABSTRACT_MARKERS_ZH:
-                abstract_count += 1
-            # 长度 >= 4 的非人名词也视为偏抽象
-            elif len(w) >= 4 and w not in ("我们", "他们", "你们", "大家", "这个", "那个"):
                 abstract_count += 1
         # 英文
         en_words = re.findall(r'[a-z]{4,}', text.lower())

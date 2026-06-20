@@ -10,6 +10,7 @@ from src.agents.soul import Soul
 from src.config import SalonConfig
 from src.llm.prompts import (
     build_hand_signal_prompt,
+    build_plan_prompt,
     build_speak_prompt,
     build_stream_speak_prompt,
     build_intermediate_step_prompt,
@@ -50,43 +51,61 @@ def compute_dialogue_position(
     return DialoguePosition.FOLLOW
 
 
-def compute_rhetorical_intent(
-    speech_type: str,
-    dialogue_position: DialoguePosition,
-    strategist_intent: str | None = None,
-) -> str:
-    """基于代码规则推导修辞意图。角色可以在 HandSignal 中覆盖。"""
-    if speech_type == "Dissent":
-        if dialogue_position == DialoguePosition.NAMED:
-            return "unsettle"
-        return "deconstruct"
+class ScenarioAssessment(BaseModel):
+    """场景评估——帮自己判断当前的对话地形。"""
 
-    if speech_type == "Thesis":
-        if strategist_intent == "establish":
-            return "crystallize"
-        return "ground"
+    dimension: str = Field(
+        description="当前讨论的主要特征：abstract（抽象概念）/ evidence（事实数据）/ emotional（情感体验）/ convergence（趋向共识）"
+    )
+    is_home_ground: bool = Field(
+        description="这个话题是否在你的核心论域内。"
+        "例如：马克思讨论经济基础是主场，讨论量子物理是客场。"
+    )
+    pressure_level: str = Field(
+        default="medium",
+        description="你此刻被挑战的压力程度：low（无人直接质疑你）/ medium（有人隐含反驳）/ high（有人点名挑战你的核心论点）"
+    )
 
-    if speech_type == "Extend":
-        return "bridge"
 
-    if speech_type == "Ask":
-        if dialogue_position == DialoguePosition.REJOIN:
-            return "invite"
-        return "unsettle"
+class RouteDecision(BaseModel):
+    """Phase 1 输出：发言路线决策。只做判断，不生成内容。"""
 
-    if speech_type == "Concede":
-        return "crystallize"
-
-    if speech_type == "New_Angle":
-        return "ground"
-
-    return "invite"
+    speech_type: str = Field(
+        description="你要采取的修辞动作。"
+        "Thesis=提出明确立场 / Dissent=反驳他人论点 / Extend=在他人基础上推进 / "
+        "New_Angle=引入全新视角 / Concede=承认对方有理 / Ask=提出真诚疑问 / Pass=本轮不发言"
+    )
+    posture: str = Field(
+        default="",
+        description="从你的姿态库中选择一个切入棱镜。ID 名称，如 concept_surgery。"
+        "优先选择与上一轮不同的姿态。如果没有合适的姿态，留空。"
+    )
+    scenario: ScenarioAssessment = Field(
+        description="对当前对话地形的评估。帮自己想清楚：这是什么性质的讨论？我在主场还是客场？压力多大？"
+    )
+    material_needed: str | None = Field(
+        default=None,
+        description="如果你需要具体素材（数据、案例、引用）来支撑本轮论点，在此说明需要什么。"
+        "如果已有足够素材或不需要素材，留 null。"
+    )
+    rhetorical_intent: str = Field(
+        description="你的修辞意图：deconstruct（拆解对方论证）/ invite（邀请他人参与）/ "
+        "ground（把抽象拉回具体）/ bridge（连接不同观点）/ unsettle（动摇对方确信）/ crystallize（凝聚共识）"
+    )
+    needs_search: bool = Field(
+        default=False,
+        description="你是否需要搜索工具来获取对话中尚未出现的具体信息。只有当你确实缺少关键事实时才设为 true。"
+    )
+    reasoning: str = Field(
+        default="",
+        description="为什么选这个路线组合。一句话。"
+    )
 
 
 class SpeechOutput(BaseModel):
-    review: str | None = Field(default=None, description="信息咀嚼：客观梳理对话流，盘点他人观点。")
-    thought: str | None = Field(default=None, description="逻辑推演：作为角色的内在思考过程（CoT）。你的世界观如何处理这些信息？你打算如何表达才能让听众直接听懂？")
-    speech: str = Field(description="正式开口：你最终公开发表的发言内容。直接回应对方的论证，不要使用礼貌性垫词。")
+    review: str | None = Field(default=None, description="简要梳理对话流中你在意的交锋点。帮自己理清当前讨论的状态。")
+    thought: str | None = Field(default=None, description="你的第一人称心理活动——作为这个角色，你此刻在想什么？有情绪、有直觉、有犹豫都可以。不是结构化报告，是内心独白。")
+    speech: str = Field(description="你最终公开发表的发言内容。直接回应对方的论证，不要使用礼貌性垫词。")
     speech_type: str = Field(
         description="你的发言类型，必须与你的意图一致",
         json_schema_extra={"enum": ["Thesis", "Dissent", "Extend", "New_Angle", "Concede", "Ask", "Pass"]},
@@ -102,13 +121,11 @@ class SpeechOutput(BaseModel):
     )
     understood_claims: list[str] = Field(
         default_factory=list,
-        description="你对上一轮发言者核心论点的理解。用一句不包含隐喻的直白话概括，格式：'发言者名: 论点概括'。"
-        "如果对方的发言你无法用直白语言复述（只能用比喻），说明你没有理解，留空并在 thought 中说明。"
+        description="帮自己想清楚：他到底在说什么？用你自己的话概括，不用术语。格式：'发言者名: 论点概括'。想清楚了再发言。"
     )
     stance_update: str | None = Field(
         default=None,
-        description="你在当前问题上的立场，一句话。如果你之前表达过立场但现在修正了，也请说明。"
-        "当 speech_type 为 Thesis/Dissent/Concede 时必须填写。"
+        description="帮自己想清楚：我在这件事上的立场是什么？一句话。如果修正了之前的立场也请说明。"
     )
     stance_confidence: str = Field(
         default="tentative",
@@ -117,24 +134,21 @@ class SpeechOutput(BaseModel):
     )
     target_claim: str | None = Field(
         default=None,
-        description="你反驳的具体论点是什么，一句话概括。仅在 Dissent 类型时填写。"
-        "格式：'发言者名: 论点概括'。"
+        description="帮自己想清楚：我到底在反驳什么？一句话概括。格式：'发言者名: 论点概括'。"
     )
 
     @model_validator(mode="after")
     def validate_conditional_required(self) -> "SpeechOutput":
-        """条件必填验证：Thesis/Dissent/Concede 时 stance_update 必须填写。
+        """条件必填验证：自动填充缺失的分析字段。
 
-        采用 warning + 自动填充策略（而非 raise ValueError），原因：
+        采用静默自动填充策略（而非 raise ValueError），原因：
         - LLM 输出不符合 schema 的情况经常发生，raise 会触发 _extract_speech_from_error fallback
         - fallback 会丢失原始 speech_type，退化为 Extend，导致立场追踪系统产生缺失数据
-        - 自动填充默认值比完全丢失更好
+        - 这些字段是辅助分析用的，缺失不应阻断发言生成
         """
         if self.speech_type in ("Thesis", "Dissent", "Concede") and not self.stance_update:
-            logger.warning(f"speech_type={self.speech_type} 但 stance_update 为空，自动填充")
             object.__setattr__(self, "stance_update", "（未明确表达）")
         if self.speech_type == "Dissent" and not self.target_claim:
-            logger.warning(f"speech_type=Dissent 但 target_claim 为空，自动填充")
             object.__setattr__(self, "target_claim", "（未指明具体论点）")
         return self
 
@@ -157,7 +171,12 @@ class IntermediateStep(BaseModel):
 
 
 class HandSignal(BaseModel):
-    """轻量级举手信号——只表达方向，不预设论点。"""
+    """轻量级举手信号——只表达方向，不预设论点。
+
+    注意：沙龙模式已改用规则引擎（IntentEngine），不再使用此 schema。
+    此类仍被 debate/interview 模式的 generate_intent() 使用。
+    以下字段在运行时未被消费（死代码）：want_to_speak, search_queries, topic_resonance。
+    """
     want_to_speak: bool = Field(default=True, description="Whether I want to speak this round")
     energy: str = Field(
         default="medium",
@@ -290,6 +309,113 @@ class BaseAgent:
                 target=None,
             )
 
+    def _plan_speech(
+        self,
+        context: DiscussionContext,
+        llm: LLMClient,
+        round_info: str = "",
+        discussion_intent: str = "",
+        dialogue_position: str = "",
+        current_question: str = "",
+    ) -> RouteDecision:
+        """阶段1（路线决策）：综合判断发言路线。
+
+        使用与阶段2相同的对话上下文窗口，输出纯文本格式的路线决策。
+        使用 chat() 而非 chat_structured()，避免 JSON Schema 注入开销。
+        """
+        messages = build_plan_prompt(
+            agent_name=self.name,
+            core_text=self.soul.core_text,
+            topic=context.topic,
+            whiteboard=context.whiteboard_brief,
+            agent_memory=context.agent_memory_text,
+            summarized_history=context.summarized_history,
+            recent_messages=context.recent_messages,
+            current_question=current_question,
+            discussion_intent=discussion_intent,
+            dialogue_position=dialogue_position,
+            round_info=round_info,
+            strategy_catalog=self.soul.get_strategy_catalog(),
+            posture_library=self.soul.get_postures_summary(),
+            language=self.config.discussion.language,
+        )
+
+        try:
+            raw = llm.chat(messages)
+            decision = self._parse_route_decision(raw)
+            logger.info(
+                f"[{self.name}] 阶段1 决策: {decision.speech_type} | "
+                f"姿态={decision.posture or '无'} | "
+                f"场景={decision.scenario.dimension} | "
+                f"主场={decision.scenario.is_home_ground} | "
+                f"压力={decision.scenario.pressure_level} | "
+                f"修辞={decision.rhetorical_intent}"
+            )
+            return decision
+        except Exception as e:
+            logger.warning(f"[{self.name}] 阶段1 决策失败: {e}，默认 Extend")
+            return RouteDecision(
+                speech_type="Extend",
+                scenario=ScenarioAssessment(dimension="abstract", is_home_ground=True),
+                rhetorical_intent="bridge",
+            )
+
+    @staticmethod
+    def _parse_route_decision(raw: str) -> RouteDecision:
+        """从 LLM 的纯文本输出中解析路线决策。"""
+        import re
+
+        def _extract(key: str, default: str = "") -> str:
+            pattern = rf"(?:^|\n)\s*{key}\s*[:：]\s*(.+?)(?:\n|$)"
+            m = re.search(pattern, raw, re.IGNORECASE)
+            return m.group(1).strip() if m else default
+
+        speech_type = BaseAgent._parse_speech_type(_extract("speech_type", "Extend"))
+        rhetorical_intent = _extract("rhetorical_intent", "bridge")
+        posture = _extract("posture", "")
+        needs_search = _extract("needs_search", "false").lower() in ("true", "yes", "1")
+        reasoning = _extract("reasoning", "")
+
+        # 场景评估：从 reasoning 中推断，或使用默认值
+        dimension = "abstract"
+        is_home_ground = True
+        pressure_level = "medium"
+        # 尝试从输出中提取场景信息
+        dim_match = re.search(r"dimension\s*[:：]\s*(\w+)", raw, re.IGNORECASE)
+        if dim_match:
+            dimension = dim_match.group(1).lower()
+        home_match = re.search(r"is_home_ground\s*[:：]\s*(true|false)", raw, re.IGNORECASE)
+        if home_match:
+            is_home_ground = home_match.group(1).lower() == "true"
+        pressure_match = re.search(r"pressure_level\s*[:：]\s*(\w+)", raw, re.IGNORECASE)
+        if pressure_match:
+            pressure_level = pressure_match.group(1).lower()
+
+        return RouteDecision(
+            speech_type=speech_type,
+            posture=posture,
+            scenario=ScenarioAssessment(
+                dimension=dimension,
+                is_home_ground=is_home_ground,
+                pressure_level=pressure_level,
+            ),
+            rhetorical_intent=rhetorical_intent,
+            needs_search=needs_search,
+            reasoning=reasoning,
+        )
+
+    @staticmethod
+    def _parse_speech_type(raw: str) -> str:
+        """将 LLM 的文本响应解析为合法的 speech_type 枚举值。"""
+        mapping = {
+            "thesis": "Thesis", "dissent": "Dissent", "extend": "Extend",
+            "new_angle": "New_Angle", "new angle": "New_Angle",
+            "concede": "Concede", "ask": "Ask", "summarize": "Summarize",
+            "pass": "Pass",
+        }
+        normalized = raw.strip().lower().replace('"', '').replace("'", "")
+        return mapping.get(normalized, "Extend")
+
     def speak(
         self,
         context: DiscussionContext,
@@ -298,69 +424,80 @@ class BaseAgent:
         tools: ToolRegistry | None = None,
         emit_event: callable | None = None,
         discussion_intent: str = "",
-        speech_type_hint: str = "",
-        scene_context: str = "",
         dialogue_position: str = "",
-        energy: str = "",
-        rhetorical_intent: str | None = None,
+        current_question: str = "",
+        phase_speech_type_guidance: str = "",
     ) -> SpeechOutput:
-        """发言。如果传入了 tools，支持工作循环中的工具调用。
+        """发言（两阶段）：阶段1 路线决策 → 阶段2 路线执行。
 
         Args:
             emit_event: 可选的事件回调，用于在工具调用过程中推送 SSE 事件到前端。
             discussion_intent: 讨论意图（来自战略家），用于分层 Soul 的 Layer 2 修饰加载。
-            speech_type_hint: 发言类型提示（来自 HandSignal.direction 的映射），用于微模块选择。
-            scene_context: 场景上下文，用于 Layer 2 修饰加载。
             dialogue_position: 对话位置（first/named/follow/rejoin），用于微模块选择。
-            energy: 能量状态（high/medium/low），用于语气选择。
-            rhetorical_intent: 修辞意图，用于工具选择。留空则由代码推导。
+            current_question: 战略家制定的本轮具体讨论问题，作为发言的核心约束。
         """
 
-        action = (
-            f"现在是第 {context.round_number} 轮，轮到你发言了。"
-            f"当前讨论主题：{context.topic}。"
-            f"请围绕这个主题发言，回应其他参与者的观点。"
-        )
+        # --- 阶段1：路线决策（完整上下文 + 结构化输出） ---
+        decision = self._plan_speech(context, llm, round_info, discussion_intent, dialogue_position, current_question)
+        speech_type = decision.speech_type
 
-        # 分层 Soul：使用 build_prompt() 加载微模块
-        if self.soul.is_layered:
-            # 如果角色没有指定 rhetorical_intent，用代码规则推导
-            effective_intent = rhetorical_intent
-            if not effective_intent and speech_type_hint:
-                effective_intent = compute_rhetorical_intent(
-                    speech_type_hint,
-                    DialoguePosition(dialogue_position) if dialogue_position else DialoguePosition.FOLLOW,
-                    discussion_intent or None,
-                )
+        # --- 阶段2：路线执行（代码组装 prompt + LLM 生成） ---
 
-            soul_text = self.soul.build_prompt(
-                speech_type=speech_type_hint or None,
-                scene_context=scene_context or None,
-                discussion_intent=discussion_intent or None,
-                dialogue_position=dialogue_position or None,
-                energy=energy or None,
-                rhetorical_intent=effective_intent,
-            )
+        # 构建本轮路线摘要（从 RouteDecision 组装）
+        route_lines = [f"策略：{speech_type}"]
+        # 策略简述
+        if speech_type in self.soul.strategy_modules:
+            module = self.soul.strategy_modules[speech_type]
+            first_sentence = module.preamble.strip().split("。")[0].split("\n")[0]
+            route_lines[0] = f"策略：{speech_type} — {first_sentence}"
+        if decision.posture:
+            posture_name = decision.posture
+            posture_detail = self.soul.get_posture_instruction(decision.posture)
+            if posture_detail:
+                posture_name = f"{decision.posture}（{posture_detail[:30]}…）"
+            route_lines.append(f"姿态：{posture_name}")
+        # 场景
+        scenario = decision.scenario
+        ground_label = "主场" if scenario.is_home_ground else "客场"
+        route_lines.append(f"场景：{scenario.dimension}，{ground_label}，压力 {scenario.pressure_level}")
+        route_lines.append(f"修辞意图：{decision.rhetorical_intent}")
+        if decision.material_needed:
+            route_lines.append(f"素材方向：{decision.material_needed}")
+        route_text = "\n".join(route_lines)
+
+        # 加载策略模块 + modifiers（speech_type 由阶段1决定）
+        scene_context = decision.scenario.dimension
+        if decision.scenario.is_home_ground:
+            scene_context += ",home_ground"
         else:
-            soul_text = self.soul.get_full_prompt()
+            scene_context += ",away_ground"
+        soul_text = self.soul.build_prompt(
+            speech_type=speech_type or None,
+            scene_context=scene_context,
+            discussion_intent=discussion_intent or None,
+            dialogue_position=dialogue_position or None,
+            energy=None,
+            rhetorical_intent=decision.rhetorical_intent,
+        )
 
         messages = build_speak_prompt(
             agent_name=self.name,
             soul_text=soul_text,
             topic=context.topic,
             whiteboard=context.whiteboard_brief,
-            archive=context.archive_text,
             summarized_history=context.summarized_history,
             recent_messages=context.recent_messages,
-            action_instruction=action,
+            current_question=current_question,
             round_info=round_info,
             language=self.config.discussion.language,
-            agent_memory=context.agent_memory_text,
             use_native_thinking=self.config.llm.use_native_thinking,
             tool_descriptions=tools.get_tool_descriptions() if tools and tools.has_tools() else "",
+            route_text=route_text,
+            posture_instruction=self.soul.get_posture_instruction(decision.posture) if decision.posture else "",
+            phase_speech_type_guidance=phase_speech_type_guidance,
         )
 
-        # 无工具：单步调用，行为不变
+        # 无工具：单步调用
         if not tools or not tools.has_tools():
             try:
                 result = llm.chat_structured(messages, SpeechOutput)
@@ -468,61 +605,57 @@ class BaseAgent:
         llm: LLMClient,
         round_info: str = "",
         discussion_intent: str = "",
-        speech_type_hint: str = "",
-        scene_context: str = "",
         dialogue_position: str = "",
-        energy: str = "",
-        rhetorical_intent: str | None = None,
+        current_question: str = "",
     ) -> Generator[str, None, None]:
-        """流式发言：逐块 yield 纯文本发言内容。
+        """流式发言（两阶段）：阶段1 路线决策 → 阶段2 流式生成。
 
-        与 speak() 使用相同的上下文信息，但不要求 JSON 输出。
+        与 speak() 使用相同的两阶段结构，但不要求 JSON 输出。
         适用于 SSE 流式传输场景，笔记本更新由调用方另行处理。
         """
 
-        action = (
-            f"现在是第 {context.round_number} 轮，轮到你发言了。"
-            f"当前讨论主题：{context.topic}。"
-            f"请围绕这个主题发言，回应其他参与者的观点。"
-            f"自然、直接地表达，不要跑题。"
-        )
+        # 阶段1：路线决策
+        decision = self._plan_speech(context, llm, round_info, discussion_intent, dialogue_position, current_question)
+        speech_type = decision.speech_type
 
-        # 分层 Soul：使用 build_prompt() 加载微模块
-        if self.soul.is_layered:
-            effective_intent = rhetorical_intent
-            if not effective_intent and speech_type_hint:
-                effective_intent = compute_rhetorical_intent(
-                    speech_type_hint,
-                    DialoguePosition(dialogue_position) if dialogue_position else DialoguePosition.FOLLOW,
-                    discussion_intent or None,
-                )
+        # 构建路线摘要
+        route_lines = [f"策略：{speech_type}"]
+        if decision.posture:
+            route_lines.append(f"姿态：{decision.posture}")
+        scenario = decision.scenario
+        ground_label = "主场" if scenario.is_home_ground else "客场"
+        route_lines.append(f"场景：{scenario.dimension}，{ground_label}，压力 {scenario.pressure_level}")
+        route_lines.append(f"修辞意图：{decision.rhetorical_intent}")
+        route_text = "\n".join(route_lines)
 
-            soul_text = self.soul.build_prompt(
-                speech_type=speech_type_hint or None,
-                scene_context=scene_context or None,
-                discussion_intent=discussion_intent or None,
-                dialogue_position=dialogue_position or None,
-                energy=energy or None,
-                rhetorical_intent=effective_intent,
-            )
+        # 加载策略模块
+        scene_context = decision.scenario.dimension
+        if decision.scenario.is_home_ground:
+            scene_context += ",home_ground"
         else:
-            soul_text = self.soul.get_full_prompt()
+            scene_context += ",away_ground"
+        soul_text = self.soul.build_prompt(
+            speech_type=speech_type or None,
+            scene_context=scene_context,
+            discussion_intent=discussion_intent or None,
+            dialogue_position=dialogue_position or None,
+            energy=None,
+            rhetorical_intent=decision.rhetorical_intent,
+        )
 
         messages = build_stream_speak_prompt(
             agent_name=self.name,
             soul_text=soul_text,
             topic=context.topic,
             whiteboard=context.whiteboard_brief,
-            archive=context.archive_text,
             summarized_history=context.summarized_history,
             recent_messages=context.recent_messages,
-            action_instruction=action,
+            current_question=current_question,
             round_info=round_info,
             language=self.config.discussion.language,
-            agent_memory=context.agent_memory_text,
             use_native_thinking=self.config.llm.use_native_thinking,
+            route_text=route_text,
         )
-        # 记录 prompt 长度（便于排查空响应问题）
         total_chars = sum(len(m.get("content", "")) for m in messages)
         logger.info(f"LLM call ({self.name}, round {context.round_number}): {len(messages)} messages, ~{total_chars} chars")
         try:

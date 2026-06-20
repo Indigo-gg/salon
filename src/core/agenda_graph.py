@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +205,61 @@ class AgendaGraph:
                     })
             data["stages"].append(stage_data)
         return yaml.dump(data, allow_unicode=True, default_flow_style=False)
+
+    @classmethod
+    def from_yaml(cls, yaml_text: str) -> AgendaGraph:
+        """从 YAML 文本反序列化为 AgendaGraph。"""
+        import yaml
+        data = yaml.safe_load(yaml_text)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid YAML: expected a dict at top level")
+
+        graph = cls(
+            topic=data.get("topic", ""),
+            core_question=data.get("core_question", ""),
+            current_node_id=data.get("current_node"),
+            exploration_strategy=ExplorationStrategy(data.get("exploration_strategy", "adaptive")),
+        )
+
+        # 重建节点
+        for stage_data in data.get("stages", []):
+            stage = AgendaStage(
+                id=stage_data["id"],
+                label=stage_data.get("label", ""),
+                core_question=stage_data.get("core_question", ""),
+            )
+            for node_data in stage_data.get("nodes", []):
+                node = AgendaNode(
+                    id=node_data["id"],
+                    question=node_data.get("question", ""),
+                    status=NodeStatus(node_data.get("status", "undiscussed")),
+                    rounds_discussed=node_data.get("rounds", 0),
+                    coverage_quality=node_data.get("coverage", "unknown"),
+                    parent_stage=stage.id,
+                )
+                graph.nodes[node.id] = node
+                stage.nodes.append(node.id)
+            graph.stages.append(stage)
+
+        return graph
+
+    def save_to_file(self, path: str) -> None:
+        """将议程图保存为 YAML 文件。"""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(self.to_yaml(), encoding="utf-8")
+
+    @classmethod
+    def load_from_file(cls, path: str) -> AgendaGraph | None:
+        """从 YAML 文件加载议程图。返回 None 如果文件不存在或解析失败。"""
+        p = Path(path)
+        if not p.exists():
+            return None
+        try:
+            return cls.from_yaml(p.read_text(encoding="utf-8"))
+        except Exception as e:
+            logger.warning(f"[AgendaGraph] Failed to load from {path}: {e}")
+            return None
 
     def get_all_questions(self) -> list[str]:
         """获取所有节点的问题文本列表。"""

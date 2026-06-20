@@ -50,6 +50,7 @@ def _repair_truncated_json(text: str) -> dict | None:
     in_string = False
     escape_next = False
     last_valid_pos = brace_start
+    string_start_pos = -1  # 当前未闭合字符串的起始位置
 
     for i, ch in enumerate(text[brace_start:], brace_start):
         if escape_next:
@@ -60,6 +61,8 @@ def _repair_truncated_json(text: str) -> dict | None:
             continue
         if ch == '"' and not escape_next:
             in_string = not in_string
+            if in_string:
+                string_start_pos = i
             continue
         if in_string:
             continue
@@ -83,15 +86,11 @@ def _repair_truncated_json(text: str) -> dict | None:
             last_valid_pos = i
 
     # JSON被截断了，尝试修复
-    # 截到最后一个有效位置，然后闭合所有未闭合的括号
+    # 策略1：截到最后一个有效位置，然后闭合所有未闭合的括号
     truncated = text[brace_start:last_valid_pos + 1]
-    # 移除末尾的逗号
     truncated = truncated.rstrip().rstrip(",")
 
-    # 闭合未闭合的括号
-    # 为每个未闭合的 } 添加 "..."
     closers = "}" * max(0, open_braces) + "]" * max(0, open_brackets)
-    # 如果最后一个有效字符是逗号或冒号，添加一个占位值
     if truncated.endswith(":"):
         truncated += '""'
     elif truncated.endswith(","):
@@ -105,6 +104,25 @@ def _repair_truncated_json(text: str) -> dict | None:
             return result
     except json.JSONDecodeError:
         pass
+
+    # 策略2：如果截断发生在字符串内部（in_string=True），尝试闭合该字符串
+    if in_string and string_start_pos > brace_start:
+        # 保留到字符串起始位置之前的内容，闭合字符串，再闭合括号
+        before_string = text[brace_start:string_start_pos]
+        # 取字符串内的部分内容作为值
+        partial_value = text[string_start_pos + 1:]  # 跳过开头的引号
+        # 闭合字符串 + 闭合所有括号
+        closers2 = '"' + "}" * max(0, open_braces) + "]" * max(0, open_brackets)
+        repaired2 = before_string + partial_value + closers2
+        # 移除末尾可能的逗号问题
+        repaired2 = repaired2.rstrip()
+        try:
+            result = json.loads(repaired2, strict=False)
+            if isinstance(result, dict):
+                logger.info(f"Successfully repaired truncated JSON (strategy 2, {len(text)} -> {len(repaired2)} chars)")
+                return result
+        except json.JSONDecodeError:
+            pass
 
     return None
 
@@ -256,12 +274,17 @@ class LLMClient:
                 # 记录 token 用量
                 if self.tracker and completion.usage:
                     u = completion.usage
+                    # 读取缓存命中的 prompt tokens（OpenAI 自动缓存）
+                    cached = 0
+                    if hasattr(u, 'prompt_tokens_details') and u.prompt_tokens_details:
+                        cached = getattr(u.prompt_tokens_details, 'cached_tokens', 0) or 0
                     self.tracker.record(
                         model=self.model,
                         call_type=_call_type,
                         prompt_tokens=u.prompt_tokens or 0,
                         completion_tokens=u.completion_tokens or 0,
                         total_tokens=u.total_tokens or 0,
+                        cached_tokens=cached,
                     )
                 return content
             except Exception as e:
@@ -420,8 +443,8 @@ class LLMClient:
                 last_error = e
                 logger.warning(f"Structured output parse attempt {attempt + 1}/{max_attempts} failed: {e}")
 
-                # 尝试修复截断的JSON
-                repaired = _repair_truncated_json(raw)
+                # 尝试修复截断的JSON（先剥离思考标签）
+                repaired = _repair_truncated_json(self._strip_thinking_tags(raw))
                 if repaired is not None:
                     try:
                         repaired = _fill_missing_fields(schema, repaired)
@@ -479,12 +502,26 @@ class LLMClient:
 
     @staticmethod
     def _strip_thinking_tags(text: str) -> str:
-        """剥离推理模型的思考标签（如 <think>...</think>、<reasoning>...</reasoning>）。"""
+        """剥离推理模型的思考标签（如 <think>...</think>、<reasoning>...</reasoning>）。
+
+        支持两种情况：
+        - 正常闭合：<think>...</think> → 移除
+        - 未闭合：<think>...(无</think>) → 尝试保留 <think> 之后的 JSON 内容
+        """
         import re
-        # 匹配常见的 thinking 标签格式
+        # 先处理正常闭合的标签
         stripped = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
         stripped = re.sub(r'<reasoning>.*?</reasoning>', '', stripped, flags=re.DOTALL)
         stripped = re.sub(r'<analysis>.*?</analysis>', '', stripped, flags=re.DOTALL)
+        # 处理未闭合的 <think> 标签
+        unclosed_match = re.search(r'<think>', stripped)
+        if unclosed_match:
+            after_think = stripped[unclosed_match.end():]
+            # 如果 <think> 后面有 JSON 内容（{ 开头），保留它
+            if "{" in after_think:
+                stripped = after_think
+            else:
+                stripped = stripped[:unclosed_match.start()]
         return stripped.strip()
 
     def _extract_json(self, text: str) -> dict:
@@ -555,4 +592,5 @@ class LLMClient:
             if repaired is not None:
                 return repaired
 
-        raise ValueError(f"Could not extract JSON from LLM response: {text[:300]}...")
+        logger.debug(f"JSON extraction failed. Response length: {len(text)}, starts with: {repr(text[:50])}")
+        raise ValueError(f"Could not extract JSON from LLM response ({len(text)} chars): {text[:500]}...")

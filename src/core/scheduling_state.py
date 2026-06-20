@@ -64,6 +64,9 @@ class SchedulingState:
     # --- KL 归一化缓冲 ---
     kl_history: list[float] = field(default_factory=list)
 
+    # --- 维度覆盖率（由 SessionController 更新） ---
+    dimension_coverage_ratio: float = 0.0  # 已覆盖维度数 / 总维度数
+
     # --- 当前轮次信息（供注入规则读取）---
     current_round: int = 0
     max_rounds: int = 50
@@ -71,6 +74,10 @@ class SchedulingState:
     # --- 动态阈值缓存（由 update() 根据参与人数计算） ---
     dyn_topic_shift: int = 12
     dyn_exhausted: int = 20
+
+    # --- 碎步循环检测 ---
+    consecutive_same_question: int = 0          # current_question 连续未变的轮数
+    _last_question_hash: str = ""               # 上一轮 current_question 的哈希
 
     @classmethod
     def from_config(cls, config: MonitorConfig) -> SchedulingState:
@@ -152,6 +159,15 @@ class SchedulingState:
         # 检测 notice 中是否包含罗盘检查内容
         if notice and any(kw in notice for kw in _ANCHOR_KEYWORDS):
             self.last_compass_check_round = round_num
+
+    def update_question_tracking(self, current_question: str) -> None:
+        """追踪 current_question 是否发生变化。"""
+        q_hash = hash(current_question.strip()) if current_question else ""
+        if q_hash == self._last_question_hash and current_question:
+            self.consecutive_same_question += 1
+        else:
+            self.consecutive_same_question = 0
+        self._last_question_hash = q_hash
 
     # -------------------------------------------------------------------
     # novelty_score 计算
@@ -379,6 +395,7 @@ class SchedulingState:
         participants: list,
         intents: dict,
         min_speakers: int = 2,
+        current_phase: str = "EXPLORATION",
     ) -> AgendaDecision:
         """第 3 层硬规则后处理。只拦截 LLM 明显犯错的情况。"""
 
@@ -388,7 +405,7 @@ class SchedulingState:
 
         # 规则 1：连续新颖度低的发言 ≥ N 次 → 根据历史决定行为
         if self.speeches_since_novel >= dyn["topic_shift"]:
-            if decision.phase == "CONVERGENCE":
+            if current_phase == "CONVERGENCE":
                 if self.topic_shifts_count >= 2:
                     # 已多次转移话题仍在重复 → 真正的穷尽，允许收敛
                     converge_notice = (
@@ -403,10 +420,6 @@ class SchedulingState:
                     )
                 else:
                     # 尚未充分探索 → 强制转移
-                    # Phase 2 变更：PhaseState 是 phase 唯一权威源，
-                    # 此处的 phase 修改会被 salon.py 中 directive.phase 覆盖。
-                    # 保留此行仅为向后兼容（无 SessionController 时仍生效）。
-                    decision.phase = "DEEPENING"
                     shift_notice = (
                         "核心论点已趋于稳定但仍在重复。"
                         "建议暂时搁置当前分歧，转向尚未充分探讨的子问题或引入新的视角。"

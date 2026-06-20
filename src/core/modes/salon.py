@@ -5,15 +5,16 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import logging
 from typing import TYPE_CHECKING
 
-from src.agents.base import BaseAgent, DialoguePosition, HandSignal, compute_dialogue_position
+from src.agents.base import BaseAgent, DialoguePosition, compute_dialogue_position
 from src.agents.moderator import ModeratorAgent
 from src.agents.scribe import ScribeAgent
 from src.agents.strategist import TopicStrategist
+from src.core.intent_engine import IntentEngineConfig, compute_priority_scores
 from src.core.moderator_signal import ModeratorSignalSystem
+from src.core.narrative_arc import build_phase_reflection
 from src.core.modes.base import DialogueModeStrategy, ModeContext
 from src.core.round_monitor import RoundMonitor
 from src.core.scheduling_state import SchedulingState
@@ -73,6 +74,7 @@ class SalonModeStrategy(DialogueModeStrategy):
             ctx.search_tool = WebSearchTool(
                 api_key=ctx.config.search.api_key,
                 max_results=ctx.config.search.max_results,
+                proxy=ctx.config.search.proxy,
             )
             # 创建工具注册表，注册搜索工具
             ctx.tool_registry = ToolRegistry()
@@ -138,34 +140,6 @@ class SalonModeStrategy(DialogueModeStrategy):
                 if ctx.token_tracker:
                     ctx.token_tracker.clear_context()
             if roadmap:
-                # 将路线图也写入白板 dimension_map（供记录员和主持人查看）
-                import yaml
-                dim_data = {
-                    "roadmap": {
-                        "core_question": roadmap.core_question,
-                        "sequence": roadmap.dimension_sequence,
-                    },
-                    "dimensions": [
-                        {
-                            "id": d.id,
-                            "label": d.label,
-                            "core_question": d.core_question,
-                            "status": "pending",
-                            "depth": 0,
-                            "notes": d.why_mandatory,
-                            "type": "core",
-                        }
-                        for d in roadmap.mandatory_dimensions
-                    ],
-                    "current_dimension": roadmap.dimension_sequence[0] if roadmap.dimension_sequence else "",
-                }
-                ctx.memory.whiteboard.update(
-                    "dimension_map",
-                    "rewrite",
-                    yaml.dump(dim_data, allow_unicode=True, default_flow_style=False),
-                    round_num=0,
-                    added_by="strategist",
-                )
                 logger.info(f"[Strategist] 路线图已初始化: {len(roadmap.mandatory_dimensions)} 个维度")
         except Exception as e:
             logger.warning(f"[Strategist] 路线图初始化失败: {e}")
@@ -241,6 +215,12 @@ class SalonModeStrategy(DialogueModeStrategy):
         round_info = self._get_round_info(ctx, round_num, phase_override=current_phase)
         logger.info(f"[Round {round_num}] === 开始 === phase={current_phase}, dim={directive.dimension_id if directive else '?'}")
 
+        # 维度切换过渡摘要：注入到 round_info 中，所有参与者可见
+        if directive and directive.should_switch_dim:
+            transition = self._build_transition_summary(ctx, directive, round_num)
+            if transition:
+                round_info = f"{transition}\n\n{round_info}"
+
         # --- Episode 生命周期管理 ---
         self._manage_episode_lifecycle(ctx, round_num, directive)
 
@@ -249,42 +229,100 @@ class SalonModeStrategy(DialogueModeStrategy):
         if ctx.strategist and (round_num == 1 or round_num % 2 == 0 or self._should_force_strategy(ctx)):
             strategy = self._strategist_decide(ctx, round_num)
         if strategy:
-            # 质量门验证（交叉检查锚点回应质量）
+            # 质量门验证（交叉检查锚点回应质量 + 罗盘信号）
             if ctx.session_ctrl:
-                strategy = ctx.session_ctrl.validate_strategy(strategy)
+                latest_compass = None
+                if hasattr(ctx, '_compass_history') and ctx._compass_history:
+                    latest_compass = ctx._compass_history[-1]
+                    # 从 dict 构建 CompassSignal 对象
+                    from src.agents.moderator import CompassSignal
+                    latest_compass = CompassSignal(
+                        alignment=latest_compass.get("alignment", 0.5),
+                        cross_talk=latest_compass.get("cross_talk", 0.5),
+                        momentum=latest_compass.get("momentum", 0.5),
+                    )
+                strategy = ctx.session_ctrl.validate_strategy(strategy, compass=latest_compass)
+            # grounding_needed 代码覆盖：用客观信号替代 LLM 判断
+            if ctx.signal_system:
+                state = ctx.signal_system.observer.state
+                ctrl = ctx.signal_system._last_control
+                if ctrl and ctrl.readability_alert > 0.7:
+                    strategy.grounding_needed = True
+                elif state.height < 0.4:
+                    strategy.grounding_needed = False  # 讨论已经够具体，不要打断
+            # notice 去重：如果与近期 notice 完全重复，清空（不替换为通用短语）
+            notice = getattr(strategy, 'moderator_notice', None)
+            if notice and notice in ctx._recent_notices:
+                strategy.moderator_notice = None
             ctx.last_strategy = strategy
+            # 叙事弧线：偏离检查
+            if ctx.session_ctrl and hasattr(strategy, 'discussion_intent'):
+                arc_hint = ctx.session_ctrl.arc_phase_hint
+                if arc_hint:
+                    # 从 phase_hint 中提取建议的 intent
+                    recommended = ""
+                    for intent in ("establish", "explore", "contend", "deepen", "synthesize"):
+                        if intent in arc_hint:
+                            recommended = intent
+                            break
+                    if recommended:
+                        ctx.session_ctrl.arc_tracker.check(strategy.discussion_intent, recommended)
+                        warning = ctx.session_ctrl.arc_tracker.get_warning()
+                        if warning:
+                            logger.info(f"[NarrativeArc] {warning}")
+            # 持久化战略家决策到 transcript
+            self._emit_strategy_to_transcript(ctx, round_num, strategy)
+            # 追加 notice 到去重队列（保留最近 5 条）
+            final_notice = getattr(strategy, 'moderator_notice', None)
+            if final_notice:
+                ctx._recent_notices.append(final_notice)
+                if len(ctx._recent_notices) > 5:
+                    ctx._recent_notices = ctx._recent_notices[-5:]
 
-        # --- Phase 1: 并发收集意图 ---
+        # --- Phase 1: 规则引擎计算发言优先级（替代 LLM intent） ---
         t0 = _time.time()
-        intents = self._collect_intents(ctx, round_num, round_info)
-        logger.info(f"[Round {round_num}] Phase1 意图收集完成: {len(intents)}人, 耗时{_time.time()-t0:.1f}s")
+        scoring = self._compute_priority_scores(ctx, round_num)
+        logger.info(f"[Round {round_num}] Phase1 规则引擎完成: {len(scoring.scores)}人, 耗时{_time.time()-t0:.1f}s")
         if ctx._ended:
             logger.info(f"[Round {round_num}] 检测到终止，提前返回")
             return round_num
 
         # --- Phase 2: 信号计算 ---
         t0 = _time.time()
-        signals, raw_signals, control = self._compute_signals(ctx, round_num, intents)
+        signals, raw_signals, control = self._compute_signals(ctx, round_num)
         ctx.last_raw_signals = raw_signals  # 存储供下一轮计算互动密度
         logger.info(f"[Round {round_num}] Phase2 信号计算完成: 耗时{_time.time()-t0:.1f}s")
 
-        # --- Phase 3: 主持人决策 ---
+        # --- Phase 3: 主持人决策（纯议题管理） ---
         t0 = _time.time()
-        decision = self._moderator_decide(ctx, round_num, intents, signals=signals)
-        logger.info(f"[Round {round_num}] Phase3 主持人决策完成: speakers={decision.speakers}, 耗时{_time.time()-t0:.1f}s")
+        decision = self._moderator_decide(ctx, round_num, scoring, signals=signals)
+        logger.info(f"[Round {round_num}] Phase3 主持人决策完成: topic_status={decision.topic_status}, compass=({decision.compass.alignment:.1f},{decision.compass.cross_talk:.1f},{decision.compass.momentum:.1f}), 耗时{_time.time()-t0:.1f}s")
         if ctx._ended:
             logger.info(f"[Round {round_num}] 检测到终止，提前返回")
             return round_num
 
+        # 存储罗盘信号供下一轮战略家使用
+        if not hasattr(ctx, '_compass_history'):
+            ctx._compass_history: list[dict] = []
+        ctx._compass_history.append({
+            "round": round_num,
+            "alignment": decision.compass.alignment,
+            "cross_talk": decision.compass.cross_talk,
+            "momentum": decision.compass.momentum,
+        })
+        # 保留最近 5 轮
+        if len(ctx._compass_history) > 5:
+            ctx._compass_history = ctx._compass_history[-5:]
+
         # --- Phase 4: 调度防线后处理 ---
-        decision = self._post_process(ctx, round_num, decision, raw_signals, control, signals, intents=intents)
+        decision = self._post_process(ctx, round_num, decision, raw_signals, control, signals, scoring=scoring)
 
         # --- Phase 5: 记录决策 + emit ---
-        self._emit_decision(ctx, round_num, decision, intents, signals)
+        self._emit_decision(ctx, round_num, decision, signals, scoring=scoring)
 
         # --- Phase 6: 串行发言 ---
         t0 = _time.time()
-        self._serial_speak(ctx, round_num, round_info, decision, intents)
+        self._serial_speak(ctx, round_num, round_info, decision)
         logger.info(f"[Round {round_num}] Phase6 串行发言完成: 耗时{_time.time()-t0:.1f}s")
 
         logger.info(f"[Round {round_num}] === 结束 ===")
@@ -297,8 +335,8 @@ class SalonModeStrategy(DialogueModeStrategy):
         # 优先从 PhaseState 读取阶段（权威源）
         if ctx.session_ctrl and ctx.session_ctrl.phase.phase == "CLOSING":
             return False
-        # 兼容：无 SessionController 时检查 moderator
-        if not ctx.session_ctrl and ctx.moderator and ctx.moderator.phase == "CLOSING":
+        # 兼容：无 SessionController 时从 directive 读取
+        if not ctx.session_ctrl and ctx.current_directive and ctx.current_directive.phase == "CLOSING":
             return False
         return True
 
@@ -376,6 +414,62 @@ class SalonModeStrategy(DialogueModeStrategy):
             if ctx.token_tracker:
                 ctx.token_tracker.clear_context()
 
+    def _update_agent_memory_from_speech(
+        self, ctx: ModeContext, agent: BaseAgent, output: SpeechOutput, round_num: int,
+    ) -> None:
+        """发言后更新立场图谱和论证库存（v2 数据管线）。"""
+        from src.memory.agent_memory import ArgumentEntry
+
+        agent_stack = ctx.memory.get_or_create_memory(agent.agent_id)
+        current_node_id = None
+        if ctx.session_ctrl and ctx.session_ctrl.agenda_graph:
+            current_node = ctx.session_ctrl.agenda_graph.get_current_node()
+            if current_node:
+                current_node_id = current_node.id
+
+        # 1. 立场图谱更新（Thesis/Dissent/Concede 时有 stance_update）
+        if output.stance_update and current_node_id:
+            agent_stack.position_map.update(
+                question_id=current_node_id,
+                stance=output.stance_update,
+                confidence=getattr(output, 'stance_confidence', 'tentative'),
+                round_num=round_num,
+            )
+
+        # 2. 论证库存更新（所有实质性发言都记录）
+        if output.speech_type != "Pass" and output.speech and len(output.speech) > 20:
+            arg_type_map = {
+                "Thesis": "thesis",
+                "Dissent": "rebuttal",
+                "Extend": "evidence",
+                "Concede": "evidence",
+                "New_Angle": "evidence",
+                "Ask": "evidence",
+            }
+            agent_stack.argument_inventory.add(ArgumentEntry(
+                question_id=current_node_id or "",
+                argument=output.speech[:200],  # 截断到 200 字作为摘要
+                argument_type=arg_type_map.get(output.speech_type, "evidence"),
+                round_expressed=round_num,
+            ))
+
+        # 3. 挑战追踪（Dissent 时标记被挑战的论证）
+        if output.speech_type == "Dissent" and output.target_claim:
+            # 找到被挑战者的 ArgumentInventory
+            # target_claim 格式："发言者名: 论点概括"
+            target_name = output.target_claim.split(": ", 1)[0] if ": " in output.target_claim else ""
+            if target_name:
+                target_agent = next(
+                    (a for a in ctx.participants if a.name == target_name), None
+                )
+                if target_agent:
+                    target_stack = ctx.memory.get_or_create_memory(target_agent.agent_id)
+                    target_stack.argument_inventory.mark_challenged(
+                        challenger=agent.name,
+                        target_claim=output.target_claim,
+                        round_num=round_num,
+                    )
+
     def _calc_interaction_density(self, ctx: ModeContext) -> float:
         """计算上一轮的互动密度（复用已有信号）。
 
@@ -407,66 +501,46 @@ class SalonModeStrategy(DialogueModeStrategy):
             source = "direct" if dim.id == current_dim_id else "cross_pollination"
             ctx.session_ctrl.dimension.record_coverage(dim.id, quality, source=source)
 
-    def _collect_intents(self, ctx: ModeContext, round_num: int, round_info: str) -> dict[str, HandSignal]:
-        """并发收集所有参与者的举手信号（轻量级方向信号）。"""
-        import time as _time
-        intents: dict[str, HandSignal] = {}
+    def _compute_priority_scores(self, ctx: ModeContext, round_num: int):
+        """规则引擎：基于对话状态计算发言优先级（替代 LLM intent）。"""
+        from src.core.intent_engine import compute_priority_scores as _compute
 
-        def _get_intent(agent):
-            agent_ctx = ctx.context_manager.build_context(agent, ctx.memory, round_num, context_type="intent")
-            if ctx.token_tracker:
-                ctx.token_tracker.set_context(agent_id=agent.agent_id, context_type="intent")
-            try:
-                return agent, agent.generate_intent(agent_ctx, ctx.llm, round_info=round_info)
-            finally:
-                if ctx.token_tracker:
-                    ctx.token_tracker.clear_context()
+        strategist_preferred = []
+        if ctx.last_strategy:
+            strategist_preferred = getattr(ctx.last_strategy, 'preferred_agents', []) or []
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ctx.participants)) as executor:
-            futures = {executor.submit(_get_intent, agent): agent for agent in ctx.participants}
-            for future in concurrent.futures.as_completed(futures):
-                agent_name = futures[future].name
-                try:
-                    agent, signal = future.result()
-                    intents[agent.agent_id] = signal
-                    logger.info(f"[Round {round_num}] 意图收集: {agent_name} → {signal.direction}")
-                except Exception as e:
-                    logger.error(f"[Round {round_num}] 意图收集失败 {agent_name}: {e}")
+        scoring = _compute(
+            participants=ctx.participants,
+            stream=ctx.memory.stream,
+            scheduling_state=ctx.scheduling_state,
+            strategist_preferred=strategist_preferred,
+        )
 
-        # Emit lightweight signal messages
-        for agent in ctx.participants:
-            signal = intents.get(agent.agent_id)
-            if not signal:
-                continue
-            target_str = f" → {signal.target}" if signal.target else ""
-            content_str = f"[举手: {signal.direction}]{target_str}"
-            signal_msg = Message(
-                id=f"msg_signal_{round_num}_{agent.agent_id}",
-                round=round_num,
-                timestamp=_now_iso(),
-                agent_id=agent.agent_id,
-                agent_name=agent.name,
-                agent_role=agent.role,
-                content=content_str,
-                speech_type="intent",
-                mentions=[],
-            )
-            ctx.memory.stream.add_message(signal_msg)
-            ctx.transcript.write_message(signal_msg)
-            if ctx.emit_event:
-                ctx.emit_event("message", signal_msg.to_dict())
+        # 记录 score 到事件流（便于调试）
+        if ctx.emit_event:
+            score_summary = {aid: round(s, 1) for aid, s in scoring.scores.items()}
+            ctx.emit_event("message", {
+                "id": f"msg_scores_{round_num}",
+                "round": round_num,
+                "timestamp": _now_iso(),
+                "agent_id": "system",
+                "agent_name": "IntentEngine",
+                "agent_role": "system",
+                "content": f"[优先级评分] {score_summary}",
+                "speech_type": "system_notice",
+                "mentions": [],
+            })
 
-        return intents
+        return scoring
 
-    def _compute_signals(self, ctx: ModeContext, round_num: int, intents: dict):
+    def _compute_signals(self, ctx: ModeContext, round_num: int):
         """计算信号（旧系统 + 新系统）。"""
-        intent_types = [i.direction for i in intents.values() if i]
         recent_messages = ctx.memory.stream.get_recent_messages(max_rounds=3)
         topic_sections = ctx.memory.whiteboard.sections.get("current_focus", [])
         topic_text = topic_sections[-1].content if topic_sections else ""
 
-        # 旧系统
-        signals = ctx.round_monitor.compute(round_num, recent_messages, topic_text, intent_types=intent_types)
+        # 旧系统（intent_types 为空，不再由 LLM 生成）
+        signals = ctx.round_monitor.compute(round_num, recent_messages, topic_text, intent_types=[])
 
         # 新系统
         participant_ids = [a.agent_id for a in ctx.participants]
@@ -479,6 +553,37 @@ class SalonModeStrategy(DialogueModeStrategy):
         logger.info(f"Signal state: {ctx.signal_system.get_state_summary()}")
 
         return signals, raw_signals, control
+
+    def _build_transition_summary(self, ctx: ModeContext, directive, round_num: int = 0) -> str:
+        """维度切换时生成结构化过渡摘要，注入到所有参与者的 context。"""
+        parts = ["## 维度过渡"]
+
+        # 上一维度的结论（从 whiteboard 提取）
+        wb = ctx.memory.whiteboard
+        # 确保冷归档在此路径也被触发，避免过渡摘要包含过时条目
+        wb._archive_stale_entries(round_num)
+        consensus_entries = wb.sections.get("consensus", [])
+        disagreement_entries = wb.sections.get("disagreements", [])
+
+        if consensus_entries:
+            active_consensus = [e for e in consensus_entries if not e.cold]
+            if active_consensus:
+                parts.append(f"已达成的共识：{active_consensus[-1].content}")
+
+        if disagreement_entries:
+            active_disagree = [e for e in disagreement_entries if not e.cold]
+            if active_disagree:
+                unresolved = [e.content for e in active_disagree[-3:]]
+                parts.append(f"未解决的分歧：{'; '.join(unresolved)}")
+
+        # 新维度信息
+        parts.append(f"本轮讨论焦点：{directive.dimension_label}")
+        if directive.current_question:
+            parts.append(f"核心问题：{directive.current_question}")
+
+        parts.append("请将你的发言从上一个议题自然过渡到新议题。不要重复上一个议题的细节。")
+
+        return "\n".join(parts)
 
     def _build_perception_data(self, ctx: ModeContext, round_num: int, signals) -> str:
         """从信号数据生成精简感知摘要（主持人只做战术调度，不做内容质量判断）。"""
@@ -539,13 +644,8 @@ class SalonModeStrategy(DialogueModeStrategy):
             return "以下词在近期被频繁使用，注意含义是否漂移：" + "、".join(drift_words[:5])
         return ""
 
-    def _moderator_decide(self, ctx: ModeContext, round_num: int, intents: dict, signals=None):
-        """主持人 LLM 决策。"""
-        # 构建 agent_id → name 映射，帮助 LLM 区分 ID 和名字
-        id_to_name = {a.agent_id: a.name for a in ctx.participants}
-        intents_summary = {
-            a_id: f"[{i.direction}] → {i.target or '自由'}" for a_id, i in intents.items() if i
-        }
+    def _moderator_decide(self, ctx: ModeContext, round_num: int, scoring=None, signals=None):
+        """主持人 LLM 决策（纯议题管理，不选人）。"""
         signal_injection = ctx.signal_system.get_moderator_injection()
 
         # 注入战略家的场控通知（主持人只做传递）
@@ -553,31 +653,51 @@ class SalonModeStrategy(DialogueModeStrategy):
             strategist_notice = f"【战略家通知】{ctx.last_strategy.moderator_notice}"
             signal_injection = f"{signal_injection}\n\n{strategist_notice}" if signal_injection else strategist_notice
 
-        min_speakers = len(ctx.participants) // 2 + 1
         ctx_mod = ctx.context_manager.build_context(ctx.moderator, ctx.memory, round_num, context_type="moderator")
 
-        # 精简感知数据（移除抽象度检测）
+        # 精简感知数据
         perception_data = self._build_perception_data(ctx, round_num, signals)
 
-        logger.info(f"[Round {round_num}] 主持人输入: {len(intents_summary)} 个意图, min_speakers={min_speakers}")
+        # 构建发言人摘要（供主持人参考，但不选人）
+        speaker_summary = ""
+        if scoring:
+            id_to_name = {a.agent_id: a.name for a in ctx.participants}
+            lines = []
+            for aid in scoring.ranked_ids[:5]:
+                detail = scoring.details.get(aid)
+                if detail:
+                    name = id_to_name.get(aid, aid)
+                    flags = []
+                    if detail.is_red_line:
+                        flags.append("红牌保护")
+                    if detail.is_preferred:
+                        flags.append("战略家推荐")
+                    if detail.was_asked:
+                        flags.append("被提问")
+                    flag_str = f" [{', '.join(flags)}]" if flags else ""
+                    lines.append(f"- {name}: score={detail.score:.1f}{flag_str}")
+            speaker_summary = "\n".join(lines)
 
         if ctx.token_tracker:
             ctx.token_tracker.set_context(agent_id="moderator", context_type="moderator")
         try:
-            decision = ctx.moderator.decide_agenda_and_speakers(
-                ctx_mod, intents_summary, ctx.llm, min_speakers=min_speakers,
-                signal_injection=signal_injection, perception_data=perception_data,
-                round_num=round_num, id_to_name=id_to_name,
+            decision = ctx.moderator.decide_agenda(
+                ctx_mod, ctx.llm,
+                speaker_summary=speaker_summary,
+                signal_injection=signal_injection,
+                perception_data=perception_data,
+                round_num=round_num,
             )
         finally:
             if ctx.token_tracker:
                 ctx.token_tracker.clear_context()
 
-        # 如果战略家要求具体化，注入到主持人通知
-        if ctx.last_strategy and ctx.last_strategy.grounding_needed and not decision.notice:
-            decision.notice = "讨论中抽象概念比例较高，请发言者关联具体场景或例子。"
+        # 将规则引擎的 speaker 排序写入 decision.speakers（兼容后续流程）
+        if scoring:
+            decision.speakers = scoring.ranked_ids
 
-        logger.info(f"[Round {round_num}] 主持人决策: speakers={decision.speakers}, phase={decision.phase}")
+        log_phase = ctx.current_directive.phase if ctx.current_directive else "?"
+        logger.info(f"[Round {round_num}] 主持人决策: topic_status={decision.topic_status}, phase={log_phase}")
 
         # LLM 反馈
         ctx.signal_system.update_llm_feedback(
@@ -586,7 +706,7 @@ class SalonModeStrategy(DialogueModeStrategy):
         )
         return decision
 
-    def _post_process(self, ctx: ModeContext, round_num: int, decision, raw_signals, control, signals, intents=None):
+    def _post_process(self, ctx: ModeContext, round_num: int, decision, raw_signals, control, signals, scoring=None):
         """调度防线后处理。"""
         participant_ids = [a.agent_id for a in ctx.participants]
         min_speakers = len(ctx.participants) // 2 + 1
@@ -599,49 +719,24 @@ class SalonModeStrategy(DialogueModeStrategy):
         rounds_since_anchor = getattr(signals, 'rounds_since_anchor', 0)
         ctx.scheduling_state.update_anchor(round_num, rounds_since_anchor, decision.notice)
 
-        # 战略约束：调整发言人优先级
-        if ctx.last_strategy and intents:
-            # 适配新 StrategyOutput：target_dimension 从 DimensionState 读取
-            class _StrategyCompat:
-                """将新 StrategyOutput 适配为 apply_strategy_constraint 期望的接口"""
-                def __init__(self, strategy, session_ctrl):
-                    target_dim = (
-                        session_ctrl.dimension.current_dimension_id
-                        if session_ctrl
-                        else ""
-                    )
-                    self.direction = type('Dir', (), {
-                        'preferred_agents': strategy.preferred_agents,
-                        'anchor_question': strategy.anchor_question,
-                        'target_dimension': target_dim,
-                    })()
-                    self.convergence_response = None
-
-            compat = _StrategyCompat(ctx.last_strategy, ctx.session_ctrl)
-            original_speakers = list(decision.speakers or [])
-            final_speakers, forced = ctx.scheduling_state.apply_strategy_constraint(
-                decision, compat, intents, ctx.participants
-            )
-            decision.speakers = final_speakers
-            ctx._forced_callouts = forced
-            logger.info(f"[Round {round_num}] 战略约束: {original_speakers} -> {final_speakers}")
+        # 战略约束：规则引擎已在 score 中处理了 preferred_agents 加分
+        # 只需保留红牌保护和沉默保护（在 post_process 中处理）
+        if scoring:
+            ctx._forced_callouts = set()  # 不再有 forced_callouts
+            logger.info(f"[Round {round_num}] 战略约束已由规则引擎处理")
 
         pre_pp_speakers = list(decision.speakers or [])
-        decision = ctx.scheduling_state.post_process(decision, ctx.participants, intents={}, min_speakers=min_speakers)
+        current_phase = ctx.current_directive.phase if ctx.current_directive else "EXPLORATION"
+        decision = ctx.scheduling_state.post_process(decision, ctx.participants, intents={}, min_speakers=min_speakers, current_phase=current_phase)
         if list(decision.speakers or []) != pre_pp_speakers:
             logger.info(f"[Round {round_num}] post_process 改变了 speakers: {pre_pp_speakers} -> {decision.speakers}")
 
-        # Phase 2: 使用 PhaseState 作为 phase 唯一权威源
-        # （替代原 should_force_closing 直接修改 decision.phase 的逻辑）
-        if ctx.current_directive:
-            decision.phase = ctx.current_directive.phase
-        elif ctx.scheduling_state.should_force_closing(round_num, ctx.config.discussion.max_rounds):
+        # Phase 2: 使用 PhaseState 作为 phase 唯一权威源（phase 已从 AgendaDecision 移除）
+        if not ctx.current_directive and ctx.scheduling_state.should_force_closing(round_num, ctx.config.discussion.max_rounds):
             # 兼容无 SessionController 的情况
-            if decision.phase != "CLOSING":
-                closing_notice = "讨论时间已接近尾声，现在进入最终总结阶段。请各位给出核心立场的最终陈述。"
-                decision.phase = "CLOSING"
-                decision.notice = (decision.notice + "\n" if decision.notice else "") + closing_notice
-                logger.info(f"SchedulingState: forced CLOSING at round {round_num}")
+            closing_notice = "讨论时间已接近尾声，现在进入最终总结阶段。请各位给出核心立场的最终陈述。"
+            decision.notice = (decision.notice + "\n" if decision.notice else "") + closing_notice
+            logger.info(f"SchedulingState: forced CLOSING at round {round_num}")
 
         # 最终保底：确保至少 min_speakers 人发言
         min_sp = len(ctx.participants) // 2 + 1
@@ -656,7 +751,7 @@ class SalonModeStrategy(DialogueModeStrategy):
 
         return decision
 
-    def _emit_decision(self, ctx: ModeContext, round_num: int, decision, intents: dict, signals):
+    def _emit_decision(self, ctx: ModeContext, round_num: int, decision, signals, scoring=None):
         """记录决策到白板和事件。"""
         import dataclasses
         import json
@@ -680,65 +775,159 @@ class SalonModeStrategy(DialogueModeStrategy):
             if ctx.emit_event:
                 ctx.emit_event("message", notice_msg.to_dict())
 
-        # 主持人提问锚定：将核心问题写入 current_focus
-        if decision.pending_question:
+        # 战略家问题锚定：将战略家新生成的 current_question 写入 current_focus
+        # 优先使用本轮战略家决策的 current_question（新数据），
+        # 而非 RoundDirective.current_question（来自 AgendaGraph，可能是上一轮的）
+        strategist_question = ""
+        if ctx.last_strategy:
+            strategist_question = (
+                getattr(ctx.last_strategy, 'current_question', '')
+                or getattr(ctx.last_strategy, 'anchor_question', '')
+            )
+        if not strategist_question and ctx.current_directive:
+            strategist_question = ctx.current_directive.current_question
+        if strategist_question:
             ctx.memory.whiteboard.update(
                 section="current_focus",
                 action="rewrite",
-                content=f"【待回答】{decision.pending_question}",
+                content=strategist_question,
                 round_num=round_num,
-                added_by="moderator",
+                added_by="strategist",
             )
-            logger.info(f"[Moderator] 锚定核心问题到 current_focus: {decision.pending_question}")
+            logger.info(f"[Strategist] 锚定当前问题到 current_focus: {strategist_question[:50]}")
 
-        # 记录被驳回的意图
-        if decision.reject_intents:
+        # 战略家状态写入白板：discussion_intent + moderator_notice + topic_relevance
+        if ctx.last_strategy:
+            intent = getattr(ctx.last_strategy, 'discussion_intent', '')
+            notice = getattr(ctx.last_strategy, 'moderator_notice', '')
+            relevance = getattr(ctx.last_strategy, 'topic_relevance', None)
+            if intent or notice:
+                parts = []
+                if intent:
+                    parts.append(f"讨论意图: {intent}")
+                if notice:
+                    parts.append(f"场控通知: {notice}")
+                if relevance is not None:
+                    parts.append(f"话题关联度: {relevance:.1f}")
+                state_text = " | ".join(parts)
+                ctx.memory.whiteboard.update(
+                    section="strategist_state",
+                    action="rewrite",
+                    content=state_text,
+                    round_num=round_num,
+                    added_by="strategist",
+                )
+                logger.info(f"[Strategist] 状态写入白板: {state_text[:80]}")
+
+        # 罗盘信号写入白板（每 5 轮写入趋势摘要）
+        if hasattr(ctx, '_compass_history') and len(ctx._compass_history) >= 3 and round_num % 5 == 0:
+            recent = ctx._compass_history[-3:]
+            avg_a = sum(c["alignment"] for c in recent) / len(recent)
+            avg_c = sum(c["cross_talk"] for c in recent) / len(recent)
+            avg_m = sum(c["momentum"] for c in recent) / len(recent)
+            compass_text = f"近3轮罗盘趋势: 对齐度={avg_a:.1f} 交锋度={avg_c:.1f} 推进力={avg_m:.1f}"
+            if avg_a < 0.4:
+                compass_text += " ⚠️讨论偏离主题"
+            if avg_m < 0.4:
+                compass_text += " ⚠️讨论停滞"
+            ctx.memory.whiteboard.update(
+                section="active_concepts",
+                action="append",
+                content=compass_text,
+                round_num=round_num,
+                added_by="system",
+            )
+
+        # 记录被驳回的意图（已弃用，保留兼容）
+        if hasattr(decision, 'reject_intents') and decision.reject_intents:
             for rejected_id in decision.reject_intents:
                 logger.info(f"Agent {rejected_id}'s intent was rejected by moderator.")
-
-        # 白板议程轨迹
-        speaker_names = [a.name for a in ctx.participants if a.agent_id in (decision.speakers or [])]
-        trace_parts = [f"[第{round_num}轮] {decision.phase}"]
-        if speaker_names:
-            trace_parts.append(f"发言者: {', '.join(speaker_names)}")
-        if decision.notice:
-            trace_parts.append(f"场控: {decision.notice}")
-        # 维度信息（从 directive 读取，不再依赖 LLM 的 StrategyOutput）
-        dim_id = ctx.current_directive.dimension_id if ctx.current_directive else None
-        if dim_id:
-            anchor_q = ctx.last_strategy.anchor_question if ctx.last_strategy else ""
-            label_part = f" — {anchor_q}" if anchor_q else ""
-            trace_parts.append(f"→ 维度: {dim_id}{label_part}")
-            # 维度切换信息（从 directive 读取）
-            if ctx.current_directive.should_switch_dim:
-                trace_parts.append(f"[维度切换: {ctx.current_directive.switch_reason}]")
-        ctx.memory.whiteboard.update("agenda_trace", "add", " | ".join(trace_parts), round_num=round_num, added_by="moderator")
 
         # 决策事件（用于 /monitor）
         signals_dict = dataclasses.asdict(signals) if signals and dataclasses.is_dataclass(signals) else signals
         strategy_dim = ctx.current_directive.dimension_id if ctx.current_directive else None
-        strategy_anchor = ctx.last_strategy.anchor_question if ctx.last_strategy else None
+        strategy_anchor = (getattr(ctx.last_strategy, 'anchor_question', None) or getattr(ctx.last_strategy, 'current_question', '')) if ctx.last_strategy else None
         strategy_switch = ctx.current_directive.should_switch_dim if ctx.current_directive else False
+        event_phase = ctx.current_directive.phase if ctx.current_directive else "EXPLORATION"
         event = {
             "event": "round_decision",
             "round": round_num,
-            "phase": decision.phase,
+            "phase": event_phase,
             "speakers": decision.speakers or [],
-            "rejected": list(set(intents.keys()) - set(decision.speakers or [])),
+            "rejected": [],  # 不再有 reject_intents 机制
             "strategy_dimension": strategy_dim,
             "strategy_anchor": strategy_anchor,
             "strategy_switch": strategy_switch,
             "notice": decision.notice,
             "emotional_temperature": decision.emotional_temperature,
             "perceived_tension": decision.perceived_tension,
+            "compass": {
+                "alignment": decision.compass.alignment,
+                "cross_talk": decision.compass.cross_talk,
+                "momentum": decision.compass.momentum,
+            },
             "signals": signals_dict,
-            "intents": {aid: {"direction": i.direction, "target": i.target, "energy": i.energy} for aid, i in intents.items()},
+            "intents": {},  # intents 已由规则引擎替代
+            "scores": {aid: round(s, 1) for aid, s in scoring.scores.items()} if scoring else {},
         }
         ctx.decision_history.append(event)
         logger.info(f"Decision: {json.dumps(event, ensure_ascii=False)}")
 
-    def _serial_speak(self, ctx: ModeContext, round_num: int, round_info: str, decision, intents: dict):
-        """被选中的参与者逐个发言。"""
+    def _emit_strategy_to_transcript(self, ctx: ModeContext, round_num: int, strategy) -> None:
+        """将战略家决策完整持久化到 transcript。"""
+        import json as _json
+
+        strategy_data = {}
+        # 通用字段
+        strategy_data["moderator_notice"] = getattr(strategy, 'moderator_notice', None)
+        strategy_data["grounding_needed"] = getattr(strategy, 'grounding_needed', False)
+        strategy_data["preferred_agents"] = getattr(strategy, 'preferred_agents', [])
+        strategy_data["anchor_coverage"] = None
+        ac = getattr(strategy, 'anchor_coverage', None)
+        if ac:
+            strategy_data["anchor_coverage"] = {
+                "was_addressed": ac.was_addressed,
+                "quality": ac.quality,
+                "who_addressed": ac.who_addressed,
+                "evidence": ac.evidence,
+                "needs_escalation": ac.needs_escalation,
+            }
+
+        # v2 字段
+        if hasattr(strategy, 'current_question'):
+            strategy_data["current_question"] = strategy.current_question
+            strategy_data["discussion_intent"] = strategy.discussion_intent
+            strategy_data["thinking_hints"] = strategy.thinking_hints
+            strategy_data["agenda_updates"] = [
+                {"action": u.action, "node_id": u.node_id, "question": u.question,
+                 "merge_into": u.merge_into, "reason": u.reason}
+                for u in (strategy.agenda_updates or [])
+            ]
+        # v1 字段
+        elif hasattr(strategy, 'anchor_question'):
+            strategy_data["anchor_question"] = strategy.anchor_question
+            strategy_data["cot_template"] = getattr(strategy, 'cot_template', '')
+
+        content = _json.dumps(strategy_data, ensure_ascii=False)
+        msg = Message(
+            id=f"msg_strategy_{round_num}",
+            round=round_num,
+            timestamp=_now_iso(),
+            agent_id="strategist",
+            agent_name="战略家",
+            agent_role="strategist",
+            content=content,
+            speech_type="strategy_decision",
+            mentions=[],
+        )
+        ctx.memory.stream.add_message(msg)
+        ctx.transcript.write_message(msg)
+        if ctx.emit_event:
+            ctx.emit_event("message", msg.to_dict())
+        logger.info(f"[Strategist] 决策已持久化: round={round_num}")
+
+    def _serial_speak(self, ctx: ModeContext, round_num: int, round_info: str, decision):
+        """被选中的参与者逐个发言（两阶段：阶段1确定类型 → 阶段2生成发言）。"""
         import time as _time
 
         speaker_ids = decision.speakers or [a.agent_id for a in ctx.participants]
@@ -762,8 +951,6 @@ class SalonModeStrategy(DialogueModeStrategy):
                 if ctx._ended:
                     break
 
-            my_signal = intents.get(speaker.agent_id)
-
             dynamic_round_info = round_info
             if breathing_hints:
                 dynamic_round_info = f"{dynamic_round_info}\n\n{breathing_hints}"
@@ -775,55 +962,68 @@ class SalonModeStrategy(DialogueModeStrategy):
 
             agenda_graph = getattr(ctx.session_ctrl, 'agenda_graph', None) if ctx.session_ctrl else None
             agent_ctx = ctx.context_manager.build_context(speaker, ctx.memory, round_num, context_type="speak", agenda_graph=agenda_graph)
-            logger.info(f"[Round {round_num}] 开始发言: {speaker.name} (LLM调用中...)")
+            logger.info(f"[Round {round_num}] 开始发言: {speaker.name} (两阶段LLM调用)")
             if ctx.token_tracker:
                 ctx.token_tracker.set_context(agent_id=speaker.agent_id, context_type="speak")
             t_speak = _time.time()
             try:
-                # v2: 传递 discussion_intent 给分层 Soul 的 Layer 2 修饰加载
+                # 讨论意图（来自战略家，用于 Layer 2 修饰）
                 discussion_intent = getattr(ctx.last_strategy, 'discussion_intent', '') if ctx.last_strategy else ''
 
-                # 微模块参数：从 HandSignal 提取 + 代码推导
-                dialogue_pos = ""
-                speech_type_hint = ""
-                scene_context = ""
-                energy = ""
-                rhetorical_intent = None
-                if my_signal:
-                    # 计算对话位置
-                    rounds_since = self._get_rounds_since_spoke(ctx, speaker.agent_id)
-                    pos = compute_dialogue_position(
-                        speaker.agent_id, speaker.name,
-                        ctx.memory.stream.get_recent_messages(5),
-                        rounds_since,
-                    )
-                    dialogue_pos = pos.value
-                    # 从 HandSignal 提取
-                    speech_type_hint = my_signal.intent_type  # direction → speech_type 映射
-                    scene_context = my_signal.scene_context
-                    energy = my_signal.energy
-                    rhetorical_intent = my_signal.rhetorical_intent
+                # 对话位置（纯代码推导）
+                rounds_since = self._get_rounds_since_spoke(ctx, speaker.agent_id)
+                pos = compute_dialogue_position(
+                    speaker.agent_id, speaker.name,
+                    ctx.memory.stream.get_recent_messages(5),
+                    rounds_since,
+                )
+                dialogue_pos = pos.value
 
+                # 提取本轮核心问题（来自战略家决策）
+                current_q = ""
+                if ctx.current_directive and ctx.current_directive.current_question:
+                    current_q = ctx.current_directive.current_question
+                elif ctx.last_strategy:
+                    current_q = getattr(ctx.last_strategy, 'current_question', '') or getattr(ctx.last_strategy, 'anchor_question', '')
+
+                # 叙事弧线：构建语义相变指令
+                phase_guidance = ""
+                if ctx.session_ctrl and discussion_intent:
+                    is_first = not ctx.session_ctrl.dimension.has_spoken_in_current_dim
+                    arc_postures = speaker.soul.arc_postures if speaker.soul else {}
+                    phase_guidance = build_phase_reflection(
+                        discussion_intent=discussion_intent,
+                        is_first_speaker_in_dim=is_first,
+                        arc_postures=arc_postures,
+                    )
+
+                # speak() 内部两阶段：阶段1确定speech_type → 加载策略模块 → 阶段2生成发言
                 output = speaker.speak(
                     agent_ctx, ctx.llm,
                     round_info=dynamic_round_info,
                     tools=ctx.tool_registry,
                     emit_event=ctx.emit_event,
                     discussion_intent=discussion_intent,
-                    speech_type_hint=speech_type_hint,
-                    scene_context=scene_context,
                     dialogue_position=dialogue_pos,
-                    energy=energy,
-                    rhetorical_intent=rhetorical_intent,
+                    current_question=current_q,
+                    phase_speech_type_guidance=phase_guidance,
                 )
             finally:
                 if ctx.token_tracker:
                     ctx.token_tracker.clear_context()
             logger.info(f"[Round {round_num}] {speaker.name} 发言完成: type={output.speech_type}, len={len(output.speech)}, 耗时{_time.time()-t_speak:.1f}s")
 
+            # 叙事弧线：标记第一个非 Pass 发言
+            if ctx.session_ctrl and output.speech_type != "Pass":
+                ctx.session_ctrl.dimension.mark_first_speech()
+
             # 读取工具调用历史
             tool_history = getattr(speaker, '_last_tool_history', [])
-            _process_speech(ctx, speaker, output, round_num, tool_history=tool_history)
+            # 构建策略 metadata
+            strategy_meta = {}
+            if dialogue_pos:
+                strategy_meta["dialogue_position"] = dialogue_pos
+            _process_speech(ctx, speaker, output, round_num, tool_history=tool_history, extra_metadata=strategy_meta)
 
             # 将发言映射到当前 episode
             if ctx.episode_tracker:
@@ -839,6 +1039,9 @@ class SalonModeStrategy(DialogueModeStrategy):
                     next_direction=output.next_direction,
                 )
 
+            # v2: 更新立场图谱 + 论证库存
+            self._update_agent_memory_from_speech(ctx, speaker, output, round_num)
+
         # 记录员白板同步（每轮发言结束后触发）
         self._scribe_sync(ctx, round_num)
 
@@ -846,6 +1049,9 @@ class SalonModeStrategy(DialogueModeStrategy):
         round_analysis = self._scribe_analyze(ctx, round_num)
         if round_analysis:
             ctx.last_round_analysis = round_analysis
+            # 消费健康度指标：将 scribe 的信号转化为状态机动作
+            if ctx.session_ctrl:
+                ctx.session_ctrl.consume_health_signals(round_analysis)
 
     def _scribe_sync(self, ctx: ModeContext, round_num: int) -> None:
         """记录员白板同步。每轮发言结束后调用。"""
@@ -869,22 +1075,35 @@ class SalonModeStrategy(DialogueModeStrategy):
         logger.info(f"[ScribeSync] 触发白板同步 (round {round_num}, 原因: {trigger_reason}, 白板字数: {whiteboard_chars})")
 
         try:
-            scribe_ctx = ctx.context_manager.build_context(ctx.scribe, ctx.memory, round_num, context_type="scribe")
-            if ctx.token_tracker:
-                ctx.token_tracker.set_context(agent_id="scribe", context_type="scribe")
-            try:
-                sync_result = ctx.scribe.sync_whiteboard(
-                    scribe_ctx, ctx.llm,
-                    whiteboard_chars=whiteboard_chars,
-                    compression_threshold=wb_config.compression_threshold_chars,
-                )
-            finally:
+            # 调用方级重试：LLMClient 已有 HTTP 级重试，此处对关键路径增加
+            # 操作级重试，避免单次 LLM 失败丢失整轮白板同步数据。
+            sync_result = None
+            max_caller_retries = 2
+            for retry_attempt in range(max_caller_retries + 1):
+                scribe_ctx = ctx.context_manager.build_context(ctx.scribe, ctx.memory, round_num, context_type="scribe")
                 if ctx.token_tracker:
-                    ctx.token_tracker.clear_context()
+                    ctx.token_tracker.set_context(agent_id="scribe", context_type="scribe")
+                try:
+                    sync_result = ctx.scribe.sync_whiteboard(
+                        scribe_ctx, ctx.llm,
+                        whiteboard_chars=whiteboard_chars,
+                        compression_threshold=wb_config.compression_threshold_chars,
+                    )
+                finally:
+                    if ctx.token_tracker:
+                        ctx.token_tracker.clear_context()
+
+                if sync_result is not None:
+                    break
+                if retry_attempt < max_caller_retries:
+                    logger.warning(
+                        f"[ScribeSync] sync_whiteboard 返回 None (round {round_num}, "
+                        f"caller retry {retry_attempt + 1}/{max_caller_retries})"
+                    )
 
             if sync_result is None:
-                logger.warning(f"[ScribeSync] sync_whiteboard 返回 None (round {round_num})")
-                self._write_scribe_log(ctx, round_num, "LLM调用失败", [])
+                logger.error(f"[ScribeSync] sync_whiteboard 在 {max_caller_retries + 1} 次尝试后仍返回 None (round {round_num})")
+                self._write_scribe_log(ctx, round_num, "LLM调用失败（已重试）", [])
                 return
 
             ops = sync_result.operations or []
@@ -920,89 +1139,68 @@ class SalonModeStrategy(DialogueModeStrategy):
         if not ctx.scribe:
             return None
 
-        scribe_ctx = ctx.context_manager.build_context(
-            ctx.scribe, ctx.memory, round_num, context_type="scribe"
-        )
-        dim_labels = self._get_dimension_labels(ctx)
+        # 从 AgendaGraph 获取问题列表（替代已移除的 dimension_map）
+        dim_labels = []
+        if ctx.session_ctrl and ctx.session_ctrl.agenda_graph:
+            dim_labels = ctx.session_ctrl.agenda_graph.get_all_questions()
 
         # 获取本轮锚定问题（从战略家输出）
         anchor_question = ""
         if ctx.last_strategy:
-            anchor_question = ctx.last_strategy.anchor_question
+            anchor_question = getattr(ctx.last_strategy, 'anchor_question', None) or getattr(ctx.last_strategy, 'current_question', '')
 
-        if ctx.token_tracker:
-            ctx.token_tracker.set_context(agent_id="scribe", context_type="scribe_analyze")
-        try:
-            result = ctx.scribe.analyze_round(
-                scribe_ctx, ctx.llm, dim_labels,
-                anchor_question=anchor_question,
-                language=ctx.config.discussion.language,
+        # 调用方级重试：避免单次 LLM 失败丢失整轮分析数据
+        result = None
+        max_caller_retries = 2
+        for retry_attempt in range(max_caller_retries + 1):
+            scribe_ctx = ctx.context_manager.build_context(
+                ctx.scribe, ctx.memory, round_num, context_type="scribe"
             )
-            if result:
-                # 质量门验证：交叉检查 LLM 的锚点回应判断
-                if result.anchor_coverage and ctx.session_ctrl:
-                    novelty = ctx.scheduling_state.get_latest_novelty() if ctx.scheduling_state else 0.5
-                    dim_round_count = ctx.session_ctrl.dimension.dim_round_count
-                    result.anchor_coverage = ctx.session_ctrl.quality_gate.validate_anchor_coverage(
-                        result.anchor_coverage, novelty, dim_round_count
-                    )
-
-                coverage_info = ""
-                if result.anchor_coverage:
-                    ac = result.anchor_coverage
-                    coverage_info = f", anchor={'addressed' if ac.was_addressed else 'ignored'}({ac.quality})"
-                logger.info(
-                    f"[ScribeAnalyze] Round {round_num}: "
-                    f"{len(result.arguments)} args, "
-                    f"{len(result.new_angles)} new angles, "
-                    f"{len(result.covered_dimensions)} dims covered{coverage_info}"
-                )
-            return result
-        except Exception as e:
-            logger.warning(f"[ScribeAnalyze] 分析失败 (round {round_num}): {e}")
-            return None
-        finally:
             if ctx.token_tracker:
-                ctx.token_tracker.clear_context()
+                ctx.token_tracker.set_context(agent_id="scribe", context_type="scribe_analyze")
+            try:
+                result = ctx.scribe.analyze_round(
+                    scribe_ctx, ctx.llm, dim_labels,
+                    anchor_question=anchor_question,
+                    language=ctx.config.discussion.language,
+                )
+            except Exception as e:
+                logger.warning(f"[ScribeAnalyze] 分析失败 (round {round_num}, attempt {retry_attempt + 1}): {e}")
+            finally:
+                if ctx.token_tracker:
+                    ctx.token_tracker.clear_context()
 
-    def _get_dimension_labels(self, ctx: ModeContext) -> list[str]:
-        """从白板 dimension_map section 提取维度标签列表。"""
-        entries = ctx.memory.whiteboard.sections.get("dimension_map", [])
-        if not entries:
-            return []
-        try:
-            import yaml
-            data = yaml.safe_load(entries[-1].content)
-            if isinstance(data, dict) and "dimensions" in data:
-                return [
-                    f"{d['label']}（核心问题：{d.get('core_question', '?')}）"
-                    if isinstance(d, dict) and d.get('core_question')
-                    else d.get('label', '?')
-                    for d in data["dimensions"]
-                    if isinstance(d, dict)
-                ]
-        except Exception:
-            pass
-        return []
+            if result is not None:
+                break
+            if retry_attempt < max_caller_retries:
+                logger.warning(
+                    f"[ScribeAnalyze] analyze_round 返回 None (round {round_num}, "
+                    f"caller retry {retry_attempt + 1}/{max_caller_retries})"
+                )
 
-    def _parse_dimension_map(self, ctx: ModeContext) -> dict | None:
-        """解析白板中的 dimension_map YAML 数据。"""
-        entries = ctx.memory.whiteboard.sections.get("dimension_map", [])
-        if not entries:
-            return None
-        try:
-            import yaml
-            data = yaml.safe_load(entries[-1].content)
-            if isinstance(data, dict):
-                return data
-            # 兜底：如果记录员写了列表格式，转换为 dict
-            if isinstance(data, list):
-                logger.warning("[DimensionMap] YAML 为列表格式，自动转换为字典")
-                return {"dimensions": data, "emergent": [], "last_new_dimension_round": 0}
-            logger.warning(f"[DimensionMap] YAML 解析结果类型异常: {type(data).__name__}")
-            return None
-        except Exception:
-            return None
+        if result:
+            # 质量门验证：交叉检查 LLM 的锚点回应判断
+            if result.anchor_coverage and ctx.session_ctrl:
+                novelty = ctx.scheduling_state.get_latest_novelty() if ctx.scheduling_state else 0.5
+                dim_round_count = ctx.session_ctrl.dimension.dim_round_count
+                result.anchor_coverage = ctx.session_ctrl.quality_gate.validate_anchor_coverage(
+                    result.anchor_coverage, novelty, dim_round_count
+                )
+
+            coverage_info = ""
+            if result.anchor_coverage:
+                ac = result.anchor_coverage
+                coverage_info = f", anchor={'addressed' if ac.was_addressed else 'ignored'}({ac.quality})"
+            logger.info(
+                f"[ScribeAnalyze] Round {round_num}: "
+                f"{len(result.arguments)} args, "
+                f"{len(result.new_angles)} new angles, "
+                f"{len(result.covered_dimensions)} dims covered{coverage_info}"
+            )
+        else:
+            logger.error(f"[ScribeAnalyze] 分析在 {max_caller_retries + 1} 次尝试后仍失败 (round {round_num})")
+        return result
+
 
     def _should_force_strategy(self, ctx: ModeContext) -> bool:
         """代码级强制触发判断——不依赖 LLM 布尔值。"""
@@ -1036,6 +1234,10 @@ class SalonModeStrategy(DialogueModeStrategy):
         if not ctx.strategist:
             return None
 
+        # 维护近期 notice 去重队列
+        if not hasattr(ctx, '_recent_notices'):
+            ctx._recent_notices: list[str] = []
+
         # 注入当前维度 ID（由 SessionController 的 DimensionState 驱动）
         if ctx.current_directive and hasattr(ctx.strategist, 'set_current_dimension'):
             ctx.strategist.set_current_dimension(ctx.current_directive.dimension_id)
@@ -1056,8 +1258,12 @@ class SalonModeStrategy(DialogueModeStrategy):
 
         # 获取上一维度的讨论总结（维度切换过渡用）
         prev_dim_summary = ""
+        should_elevate = False
+        elevate_reason = ""
         if ctx.current_directive:
             prev_dim_summary = ctx.current_directive.previous_dimension_summary
+            should_elevate = ctx.current_directive.should_elevate
+            elevate_reason = ctx.current_directive.elevate_reason
 
         if ctx.token_tracker:
             ctx.token_tracker.set_context(agent_id="strategist", context_type="strategy")
@@ -1065,6 +1271,13 @@ class SalonModeStrategy(DialogueModeStrategy):
             # v2: 如果有 AgendaGraph，使用 V2 决策
             agenda_graph = getattr(ctx.session_ctrl, 'agenda_graph', None) if ctx.session_ctrl else None
             if agenda_graph and hasattr(ctx.strategist, 'decide_strategy_v2'):
+                # 获取罗盘历史
+                compass_history = getattr(ctx, '_compass_history', None)
+                # 获取叙事弧线 phase_hint
+                arc_phase_hint = ""
+                if ctx.current_directive:
+                    arc_phase_hint = ctx.current_directive.arc_phase_hint
+
                 result = ctx.strategist.decide_strategy_v2(
                     context=strat_ctx,
                     llm=ctx.llm,
@@ -1076,6 +1289,12 @@ class SalonModeStrategy(DialogueModeStrategy):
                     last_anchor_coverage=last_coverage,
                     language=ctx.config.discussion.language,
                     previous_dimension_summary=prev_dim_summary,
+                    should_elevate=should_elevate,
+                    elevate_reason=elevate_reason,
+                    recent_notices=ctx._recent_notices,
+                    coverage_ratio=ctx.scheduling_state.dimension_coverage_ratio if ctx.scheduling_state else 0.0,
+                    compass_history=compass_history,
+                    arc_phase_hint=arc_phase_hint,
                 )
                 # 处理议程图更新
                 if result and result.agenda_updates and ctx.session_ctrl:
@@ -1093,6 +1312,10 @@ class SalonModeStrategy(DialogueModeStrategy):
                     last_anchor_coverage=last_coverage,
                     language=ctx.config.discussion.language,
                     previous_dimension_summary=prev_dim_summary,
+                    should_elevate=should_elevate,
+                    elevate_reason=elevate_reason,
+                    recent_notices=ctx._recent_notices,
+                    coverage_ratio=ctx.scheduling_state.dimension_coverage_ratio if ctx.scheduling_state else 0.0,
                 )
         finally:
             if ctx.token_tracker:
@@ -1140,72 +1363,9 @@ class SalonModeStrategy(DialogueModeStrategy):
 
         return "\n".join(parts) if parts else "（无分析数据）"
 
-    def _format_dimension_map(self, ctx: ModeContext) -> str:
-        """将维度地图格式化为可读文本（兼容新路线图格式）。"""
-        dim_map = self._parse_dimension_map(ctx)
-        if not dim_map:
-            return "（维度地图尚未初始化）"
-
-        parts = []
-
-        # 路线图信息
-        roadmap = dim_map.get("roadmap", {})
-        if roadmap:
-            parts.append(f"核心追问：{roadmap.get('core_question', '?')}")
-            parts.append(f"探索顺序：{' → '.join(roadmap.get('sequence', []))}")
-            parts.append("")
-
-        current_dim = dim_map.get("current_dimension", "")
-
-        for d in dim_map.get("dimensions", []):
-            if not isinstance(d, dict):
-                continue
-            status = d.get("status", "unknown")
-            depth = d.get("depth", 0)
-            dim_id = d.get("id", "?")
-            is_current = "▶ " if dim_id == current_dim else "  "
-            parts.append(f"{is_current}[{status}] {dim_id}: {d.get('label', '?')} (depth={depth})")
-            if d.get("core_question"):
-                parts.append(f"      核心问题: {d['core_question']}")
-            if d.get("notes"):
-                parts.append(f"      备注: {d['notes']}")
-
-        return "\n".join(parts) if parts else "（维度地图为空）"
-
     def _build_strategy_signal_summary(self, ctx: ModeContext) -> str:
         """为战略家构建信号摘要（含收敛信号）。"""
         parts = []
-        current_round = ctx.round_num
-
-        # 简单收敛信号
-        dim_map = self._parse_dimension_map(ctx)
-        if dim_map:
-            participants = ctx.participants
-
-            # 信号 1：维度锁定——只有一个 active 维度且深度超过阈值
-            active_dims = [
-                d for d in dim_map.get("dimensions", [])
-                if isinstance(d, dict) and d.get("status") == "active"
-            ]
-            if len(active_dims) == 1:
-                depth = active_dims[0].get("depth", 0)
-                threshold = max(6, int(len(participants) * 1.5))
-                if depth >= threshold:
-                    parts.append(
-                        f"⚠️ 维度锁定：'{active_dims[0].get('label', '?')}' "
-                        f"已连续讨论 {depth} 轮（阈值 {threshold}）"
-                    )
-
-            # 信号 2：维度发现活力丧失——距离上次新增维度已过 N 轮
-            last_new_round = dim_map.get("last_new_dimension_round")
-            if last_new_round is not None and current_round > 0:
-                stale_threshold = max(4, int(len(participants) * 1.0))
-                stale_rounds = current_round - last_new_round
-                if stale_rounds >= stale_threshold:
-                    parts.append(
-                        f"⚠️ 维度发现停滞：距离上次新增维度已过 {stale_rounds} 轮"
-                        f"（阈值 {stale_threshold}）。讨论可能在已知维度中空转。"
-                    )
 
         # 从信号系统获取基础信号
         if ctx.signal_system:
@@ -1241,19 +1401,28 @@ class SalonModeStrategy(DialogueModeStrategy):
             if strategy.discussion_intent:
                 parts.append(f"【讨论意图】{strategy.discussion_intent}")
             if strategy.thinking_hints:
-                # 只注入通用提示（不包含角色名的提示对所有人有效）
+                # 只注入通用提示（不包含其他角色名的提示对所有人有效）
+                # 动态获取当前所有参与者的名字，用于过滤角色专属提示
+                all_agent_names = [a.name for a in ctx.participants if a.agent_id != agent_id]
+                current_agent = next((a for a in ctx.participants if a.agent_id == agent_id), None)
+                current_name = current_agent.name if current_agent else ""
                 relevant_hints = [
                     h for h in strategy.thinking_hints
-                    if agent_id in h or "所有人" in h or not any(
-                        name in h for name in ["惠子", "卡尔", "达文", "苏拉奥迪", "马克思主义者", "科学家", "存在主义者"]
-                    )
+                    if "所有人" in h
+                    or current_name in h
+                    or agent_id in h
+                    or not any(name in h for name in all_agent_names)
                 ]
                 if relevant_hints:
                     parts.append("【你内心的提示】" + "\n".join(relevant_hints))
             injection = "\n".join(parts)
         else:
-            # v1: 使用 cot_template
-            injection = strategy.cot_template
+            # v1: 使用 current_question（cot_template 已废弃）
+            parts = []
+            q = getattr(strategy, 'current_question', None) or getattr(strategy, 'anchor_question', '')
+            if q:
+                parts.append(f"【当前讨论问题】{q}")
+            injection = "\n".join(parts) if parts else ""
 
         # 如果是强制点名的 agent（preferred 但 energy=0）
         forced = getattr(ctx, '_forced_callouts', set())
@@ -1310,9 +1479,11 @@ def _now_iso() -> str:
     return datetime.now().isoformat()
 
 
-def _process_speech(ctx: ModeContext, agent: BaseAgent, output: SpeechOutput, round_num: int, tool_history: list | None = None) -> None:
+def _process_speech(ctx: ModeContext, agent: BaseAgent, output: SpeechOutput, round_num: int, tool_history: list | None = None, extra_metadata: dict | None = None) -> None:
     """将发言写入记忆和转录，打印到终端，推送 SSE 事件。"""
     metadata = {}
+    if extra_metadata:
+        metadata.update(extra_metadata)
     if tool_history:
         metadata["tool_calls"] = [
             {"tool": h["tool"], "input": h["input"], "output": h["output"]}
@@ -1322,6 +1493,11 @@ def _process_speech(ctx: ModeContext, agent: BaseAgent, output: SpeechOutput, ro
     native_thinking = getattr(agent, '_last_thinking', '')
     if native_thinking and not output.thought:
         metadata["native_thinking"] = native_thinking
+    # v2: 立场自声明存入 metadata（供记录员立场校验）
+    if output.stance_update:
+        metadata["stance_update"] = output.stance_update
+    if output.speech_type == "Dissent" and output.target_claim:
+        metadata["target_claim"] = output.target_claim
     message = Message(
         id=f"msg_{round_num:04d}_{agent.agent_id}",
         round=round_num,

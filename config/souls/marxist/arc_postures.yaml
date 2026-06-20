@@ -1,0 +1,18 @@
+# 马克思 — 权力的X光机
+# 叙事弧线姿态配置
+
+opening:
+  - speech_type: Dissent
+    hint: "从唯物主义角度质疑问题的预设"
+  - speech_type: Thesis
+    hint: "抛出阶级分析的核心立场"
+contention:
+  - speech_type: Dissent
+    hint: "揭示对方论证背后的利益结构"
+  - speech_type: Extend
+    hint: "用历史唯物主义推进他人的论点"
+closing:
+  - speech_type: Thesis
+    hint: "一锤定音：概括物质基础层面的最终立场"
+  - speech_type: Extend
+    hint: "从交锋中发现被忽视的结构性力量"

@@ -18,6 +18,11 @@ import logging
 from typing import TYPE_CHECKING
 
 from src.core.dimension_state import DimensionState
+from src.core.narrative_arc import (
+    ArcDeviationTracker,
+    build_phase_hint,
+    compute_arc_thresholds,
+)
 from src.core.phase_state import PhaseState
 from src.core.quality_gate import QualityGate
 
@@ -47,6 +52,11 @@ class RoundDirective:
         previous_dimension_summary: str = "",
         current_question: str = "",
         discussion_intent: str = "",
+        should_elevate: bool = False,
+        elevate_reason: str = "",
+        # 叙事弧线字段
+        arc_phase: str = "",
+        arc_phase_hint: str = "",
     ):
         self.dimension_id = dimension_id
         self.dimension_label = dimension_label
@@ -58,6 +68,12 @@ class RoundDirective:
         # v2: 议程图驱动的字段
         self.current_question = current_question
         self.discussion_intent = discussion_intent
+        # 拔高信号：不切换维度，但从细节中提炼抽象原则
+        self.should_elevate = should_elevate
+        self.elevate_reason = elevate_reason
+        # 叙事弧线
+        self.arc_phase = arc_phase
+        self.arc_phase_hint = arc_phase_hint
 
     def __repr__(self) -> str:
         return (
@@ -88,6 +104,20 @@ class SessionController:
         # 同步 max_dynamic_nodes 到 AgendaGraph
         if self.agenda_graph:
             self.agenda_graph.MAX_DYNAMIC_NODES = config.agenda.max_dynamic_nodes
+        # 健康度信号追踪（由记录员 analyze_round 输出驱动）
+        self._consecutive_abstraction_descending: int = 0
+        self._force_dimension_switch: bool = False  # topic_relevance=="off_topic" 时置 True
+
+        # 叙事弧线状态
+        self._last_seen_stage_id: str | None = None
+        arc_cfg = config.narrative_arc
+        self.arc_tracker = ArcDeviationTracker(
+            warning_threshold=arc_cfg.deviation_warning_threshold,
+        )
+        self.arc_phase: str = "opening"  # 当前弧线阶段
+        self.arc_phase_hint: str = ""    # 给战略家的时间信号文本
+        self.arc_opening_threshold: int = 0
+        self.arc_contention_threshold: int = 0
 
     def advance_round(
         self,
@@ -112,6 +142,65 @@ class SessionController:
         # 1. 维度推进
         self.dimension.advance_round(round_num)
 
+        # 1a. 叙事弧线：Stage 变化检测（单一事实来源）
+        if self.agenda_graph:
+            current_node = self.agenda_graph.get_current_node()
+            if current_node:
+                current_stage_id = current_node.parent_stage or current_node.id
+                if current_stage_id != self._last_seen_stage_id:
+                    old_stage_id = self._last_seen_stage_id
+                    self._last_seen_stage_id = current_stage_id
+                    # Stage 变化了——推进 DimensionState 游标 + 弧线重置
+                    self.dimension.switch_to_next(round_num)
+                    # switch_to_next 已重置 dim_round_count=0 和 has_spoken_in_current_dim
+                    logger.info(
+                        f"[ArcReset] Stage 变更: {old_stage_id} -> {current_stage_id}, "
+                        f"dim={self.dimension.current_dimension_id}, dim_round_count 重置为 0"
+                    )
+                else:
+                    # 同一个 Stage，dim_round_count 已由 dimension.advance_round() 正常累加
+                    pass
+
+        # 1b. 叙事弧线：计算阈值和阶段
+        arc_cfg = self.config.narrative_arc
+        # 实际最大轮次：取维度上限和节点上限的较小值
+        if self.agenda_graph:
+            current_node = self.agenda_graph.get_current_node()
+            if current_node:
+                parent_stage = current_node.parent_stage or current_node.id
+                nodes_in_stage = [
+                    n for n in self.agenda_graph.nodes.values()
+                    if (n.parent_stage or n.id) == parent_stage
+                ]
+                max_node_rounds = len(nodes_in_stage) * self.config.agenda.max_rounds_per_node
+                effective_max = min(self.dimension.max_rounds_per_dim, max_node_rounds)
+            else:
+                effective_max = self.dimension.max_rounds_per_dim
+        else:
+            effective_max = self.dimension.max_rounds_per_dim
+
+        if effective_max >= arc_cfg.min_rounds_for_arc:
+            self.arc_opening_threshold, self.arc_contention_threshold = (
+                compute_arc_thresholds(effective_max)
+            )
+            # 确定当前弧线阶段
+            drc = self.dimension.dim_round_count
+            if drc < self.arc_opening_threshold:
+                self.arc_phase = "opening"
+            elif drc < self.arc_contention_threshold:
+                self.arc_phase = "contention"
+            else:
+                self.arc_phase = "closing"
+            self.arc_phase_hint = build_phase_hint(
+                drc, self.arc_opening_threshold, self.arc_contention_threshold,
+            )
+        else:
+            # 维度轮次太短，跳过弧线控制
+            self.arc_phase = "contention"  # 默认交锋，不做特殊引导
+            self.arc_phase_hint = ""
+            self.arc_opening_threshold = 0
+            self.arc_contention_threshold = 0
+
         # 2. 维度/节点切换检查
         novelty = self.scheduling.get_latest_novelty()
         speeches_since_novel = self.scheduling.speeches_since_novel
@@ -124,10 +213,16 @@ class SessionController:
             if switch:
                 next_node = self.agenda_graph.get_next_node()
                 if next_node:
+                    old_node = self.agenda_graph.get_current_node()
+                    if old_node:
+                        # 记录覆盖质量（DimensionState 游标由 Stage 变化检测驱动）
+                        self.dimension.record_coverage(
+                            old_node.parent_stage or old_node.id,
+                            "deep",
+                            source="agenda_switch",
+                        )
                     self.agenda_graph.advance_node(next_node.id)
                     reason = f"切换到问题: {next_node.question[:50]}"
-            # 同步更新 DimensionState（保持兼容）
-            self.dimension.switch_to_next(round_num)
         else:
             # v1: 使用 DimensionState
             switch, reason = self.dimension.check_switch_needed(
@@ -137,9 +232,24 @@ class SessionController:
             if switch:
                 self.dimension.switch_to_next(round_num)
 
+        # 2a. 健康度信号强制切换（由记录员 topic_relevance=="off_topic" 触发）
+        if not switch and self.should_force_dimension_switch():
+            switch = True
+            reason = "记录员检测到严重偏题，强制切换维度"
+            self.dimension.switch_to_next(round_num)
+
+        # 2b. 拔高信号检查（不切换维度，但要求战略家生成拔高问题）
+        elevate, elevate_reason = self.dimension.check_elevation_needed()
+
         # 3. 阶段推进
         uncovered = self.dimension.get_uncovered_dimensions()
         dim_covered = self.dimension.is_current_covered()
+
+        # 更新维度覆盖率指标
+        total_dims = len(self.dimension.dimension_sequence)
+        covered_count = total_dims - len(uncovered)
+        if total_dims > 0:
+            self.scheduling.dimension_coverage_ratio = covered_count / total_dims
 
         # 检查 SchedulingState 的枯竭信号
         exhaustion_signal = self._check_exhaustion()
@@ -168,6 +278,10 @@ class SessionController:
             uncovered_dims=uncovered,
             previous_dimension_summary=self.dimension.previous_dimension_summary,
             current_question=current_question,
+            should_elevate=elevate,
+            elevate_reason=elevate_reason,
+            arc_phase=self.arc_phase,
+            arc_phase_hint=self.arc_phase_hint,
         )
         self._last_directive = directive
 
@@ -191,13 +305,21 @@ class SessionController:
 
         agenda_cfg = self.config.agenda
 
+        # 诊断日志：记录每轮的切换判断输入
+        logger.info(
+            f"[AgendaSwitch] round={round_num} node={current_node.id} "
+            f"rounds_discussed={current_node.rounds_discussed} "
+            f"anchor_quality={anchor_quality} novelty={novelty:.2f} "
+            f"speeches_since_novel={speeches_since_novel}"
+        )
+
         # 规则1：轮次超时
         if current_node.rounds_discussed >= agenda_cfg.max_rounds_per_node:
             return True, f"问题已讨论 {current_node.rounds_discussed} 轮，达到上限"
 
-        # 规则2：连续低覆盖
-        if anchor_quality in ("ignored", "token"):
-            return True, f"参与者无法实质性回应当前问题"
+        # 规则2：连续低覆盖（包含 "surface"——表面回应持续多轮也应触发）
+        if anchor_quality in ("ignored", "token", "surface"):
+            return True, f"参与者无法实质性回应当前问题（质量: {anchor_quality}）"
 
         # 规则3：话题枯竭
         if (speeches_since_novel >= agenda_cfg.speeches_since_novel_threshold
@@ -224,10 +346,20 @@ class SessionController:
                 if not update.question:
                     logger.warning(f"[SessionController] agenda_update add 缺少 question，忽略")
                     continue
+                # 自动挂载到最后一个 Stage，确保节点可被序列化和选中
+                last_stage = self.agenda_graph.stages[-1] if self.agenda_graph.stages else None
+                parent_stage = last_stage.id if last_stage else ""
+                # exploration_order 设为当前最大值+1，排在预定义节点之后
+                max_order = max(
+                    (n.exploration_order for n in self.agenda_graph.nodes.values()),
+                    default=0,
+                )
                 new_node = AgendaNode(
                     id=node_id,
                     question=update.question,
                     dynamically_added=True,
+                    parent_stage=parent_stage,
+                    exploration_order=max_order + 1,
                 )
                 self.agenda_graph.add_node(new_node)
 
@@ -261,10 +393,10 @@ class SessionController:
         )
         return self.scheduling.speeches_since_novel >= dyn.get("topic_shift", 12)
 
-    def validate_strategy(self, output: StrategyOutput) -> StrategyOutput:
+    def validate_strategy(self, output: StrategyOutput, compass=None) -> StrategyOutput:
         """战略家输出后，运行质量门验证。"""
         return self.quality_gate.validate_strategy_output(
-            output, self.dimension, self.scheduling
+            output, self.dimension, self.scheduling, compass=compass
         )
 
     def record_anchor_coverage(self, quality: str) -> None:
@@ -278,6 +410,56 @@ class SessionController:
         供战略家在新维度的 CoT 中引用，实现维度间的自然过渡。
         """
         self.dimension.previous_dimension_summary = summary
+
+    def consume_health_signals(self, analysis) -> None:
+        """消费记录员的健康度指标，转化为状态机信号。
+
+        - abstraction_drift == "descending" 连续 3 轮 → 触发拔高信号
+        - repetition_flag == True → 增加枯竭计数
+        - topic_relevance == "off_topic" → 标记强制维度切换
+
+        Args:
+            analysis: RoundAnalysis 实例（scribe 的结构化分析输出）
+        """
+        if analysis is None:
+            return
+
+        # 1. 抽象度下降追踪
+        if analysis.abstraction_drift == "descending":
+            self._consecutive_abstraction_descending += 1
+            if self._consecutive_abstraction_descending >= 3:
+                logger.info(
+                    f"[SessionController] 连续 {self._consecutive_abstraction_descending} 轮抽象度下降，"
+                    f"触发拔高信号"
+                )
+                # 通过 DimensionState 的拔高机制注入（不切换维度，只提升抽象层级）
+                self.dimension._elevated_this_dim = False  # 允许再次触发拔高
+        else:
+            self._consecutive_abstraction_descending = 0
+
+        # 2. 重复标记 → 增加枯竭信号
+        if analysis.repetition_flag:
+            # 人为增加 speeches_since_novel 计数，加速枯竭检测
+            self.scheduling.speeches_since_novel += 2
+            logger.info(
+                f"[SessionController] 检测到重复发言 (repetition_flag=True)，"
+                f"speeches_since_novel 增至 {self.scheduling.speeches_since_novel}"
+            )
+
+        # 3. 偏题检测 → 强制维度切换
+        if analysis.topic_relevance == "off_topic":
+            self._force_dimension_switch = True
+            logger.warning(
+                f"[SessionController] 检测到严重偏题 (topic_relevance=off_topic)，"
+                f"下一轮将强制切换维度"
+            )
+
+    def should_force_dimension_switch(self) -> bool:
+        """检查是否有强制维度切换信号（由 consume_health_signals 设置）。"""
+        if self._force_dimension_switch:
+            self._force_dimension_switch = False  # 一次性信号，消费后重置
+            return True
+        return False
 
     @property
     def last_directive(self) -> RoundDirective | None:

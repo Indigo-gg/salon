@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+from src.agents.soul import parse_soul_title
+
 from fastapi import APIRouter, HTTPException
 
 from web.api.models import SessionCreate, SessionInfo
@@ -35,16 +37,32 @@ def _load_agent_mappings() -> tuple[dict[str, str], dict[str, str]]:
 
     # 2. Fallback: discover from soul files not yet covered
     if SOULS_DIR.exists():
+        # Flat .md files (legacy)
         for f in SOULS_DIR.glob("*.md"):
             agent_id = f.stem
             if agent_id in id_to_name:
                 continue
             try:
                 text = f.read_text(encoding="utf-8")
-                title_match = re.search(r"^#\s+(.+?)(?:\s*[—–-]\s*(.+))?$", text, re.MULTILINE)
-                name = title_match.group(2).strip() if title_match and title_match.group(2) else (
-                    title_match.group(1).strip() if title_match else agent_id
-                )
+                _, name = parse_soul_title(text)
+                id_to_name[agent_id] = name
+                name_to_id[name] = agent_id
+            except Exception:
+                continue
+
+        # Layered directories (core.md)
+        for d in SOULS_DIR.iterdir():
+            if not d.is_dir():
+                continue
+            agent_id = d.name
+            if agent_id in id_to_name:
+                continue
+            core_path = d / "core.md"
+            if not core_path.exists():
+                continue
+            try:
+                text = core_path.read_text(encoding="utf-8")
+                _, name = parse_soul_title(text)
                 id_to_name[agent_id] = name
                 name_to_id[name] = agent_id
             except Exception:
@@ -168,6 +186,8 @@ def create_session(req: SessionCreate):
     from datetime import datetime
 
     agent_ids = list(req.agent_ids)
+    if not agent_ids:
+        raise HTTPException(400, "At least one participant is required")
     resolved = _resolve_agent_ids(agent_ids)
 
     session_id = f"s_{uuid.uuid4().hex[:8]}"

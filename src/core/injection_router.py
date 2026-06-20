@@ -74,6 +74,21 @@ class InjectionRouter:
         return [
             # --- 主持人注入规则（宏观控场）---
 
+            # 0. 熔断机制：readability_score 连续 5 轮 > 0.8 → 主持人直接做翻译
+            InjectionRule(
+                name="circuit_breaker",
+                target="moderator",
+                condition=lambda s: s.consecutive_high_readability >= 5 and s.readability_score > 0.8,
+                text_builder=lambda s: (
+                    "⚠️ 【熔断】讨论的可读性已连续 5 轮处于极低水平。"
+                    "请在本轮 notice 中：用不超过 3 句日常语言重新表述"
+                    "最近讨论的核心分歧，然后抛出一个具体的、接地气的问题"
+                    "把讨论拉回现实（如："说得更直白一点，这到底是谁在什么时候做了什么决定？"）。"
+                    "不要要求下一位发言者做概括——你自己来做。"
+                ),
+                priority=100,  # 最高优先级
+            ),
+
             # 1. 密度警报：连续高密度 → 要求用故事替代新框架
             InjectionRule(
                 name="density_alert",
@@ -124,26 +139,7 @@ class InjectionRouter:
                 priority=4,
             ),
 
-            # 5. 意图失衡：Extend 意图占比过高 → 鼓励不同声音
-            InjectionRule(
-                name="intent_imbalance",
-                target="moderator",
-                condition=lambda s: (
-                    s.intent_distribution
-                    and sum(s.intent_distribution.values()) > 0
-                    and s.intent_distribution.get("Extend", 0) / sum(s.intent_distribution.values())
-                        >= cfg.extend_ratio_threshold
-                ),
-                text_builder=lambda s: (
-                    f"⚠️ 【意图失衡】最近{sum(s.intent_distribution.values())}轮中"
-                    f"{s.intent_distribution.get('Extend', 0) / sum(s.intent_distribution.values()):.0%}"
-                    f"的意图是Extend。"
-                    f"考虑优先选择Dissent或New_Angle意图的发言者，或在notice中鼓励不同声音。"
-                ),
-                priority=5,
-            ),
-
-            # 6. 可读性过载（新增）：连续高不可读 → 要求白话翻译
+            # 5. 可读性过载（新增）：连续高不可读 → 要求白话翻译
             InjectionRule(
                 name="readability_overload",
                 target="moderator",
@@ -155,6 +151,18 @@ class InjectionRouter:
                     f"把刚才的核心观点翻译成白话版。"
                 ),
                 priority=9,  # 高优先级：保护人类观众的理解
+            ),
+
+            # 6. 碎步循环检测：current_question 连续 N 轮未变 → 强制维度切换
+            InjectionRule(
+                name="stagnation_alert",
+                target="moderator",
+                condition=lambda s: s.consecutive_same_question >= 5,
+                text_builder=lambda s: (
+                    f"⚠️ 当前议题已连续 {s.consecutive_same_question} 轮未发生维度切换。"
+                    f"请在本轮 notice 中强制总结当前讨论状态，并建议战略家切换维度。"
+                ),
+                priority=11,  # 高于 density_alert 的 10
             ),
 
             # --- 参与者注入规则（微观提示）---

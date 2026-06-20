@@ -96,13 +96,45 @@ class SharedWhiteboard:
         """将陈旧条目标记为冷板凳（cold=True），保留在内存但不再喂给 LLM。"""
         if current_round <= 0:
             return
+        # 共识和意外发现使用更长的 TTL（2倍），因为它们是累积智慧和关键转折
+        # 议程轨迹有自己的滑动窗口，不走冷板凳
+        LONG_TTL = {"consensus", "surprises"}
         for key, entries in self.sections.items():
             if key == "agenda_trace":
-                continue  # 议程轨迹有自己的滑动窗口，不走冷板凳
-            ttl = 3 if key == "surprises" else self.cold_storage_ttl
+                continue
+            ttl = self.cold_storage_ttl * 2 if key in LONG_TTL else self.cold_storage_ttl
             for e in entries:
                 if not e.cold and (current_round - e.round) >= ttl:
                     e.cold = True
+
+    def set_agenda_progress(self, agenda_graph, round_num: int) -> None:
+        """根据议程图状态更新讨论阶段中的议程进度条目。
+
+        用图标标记每个维度的状态，让参与者看到讨论全局：
+        🔵 当前讨论中  ✅ 已覆盖  ⬜ 未讨论
+        """
+        parts = []
+        for stage in agenda_graph.stages:
+            nodes = [
+                agenda_graph.nodes[nid]
+                for nid in stage.nodes
+                if nid in agenda_graph.nodes
+            ]
+            statuses = [n.status.value for n in nodes]
+            if "active" in statuses:
+                icon = "🔵"
+            elif all(s in ("covered", "well_covered") for s in statuses):
+                icon = "✅"
+            elif any(s == "parked" for s in statuses):
+                icon = "⏸️"
+            else:
+                icon = "⬜"
+            parts.append(f"{icon} {stage.label}")
+        self.update(
+            "discussion_phase", "rewrite",
+            "讨论地图：" + " → ".join(parts),
+            round_num=round_num, added_by="system",
+        )
 
     def _get_active_entries(self, section: str) -> list[WhiteboardEntry]:
         """返回指定板块中未进入冷板凳的活跃条目。"""
@@ -141,6 +173,7 @@ class SharedWhiteboard:
             "active_concepts": "活跃概念清单",
             "search_materials": "检索素材池",
             "concept_load": "概念负荷状态",
+            "strategist_state": "战略家状态",
         }
         for key, entries in self.sections.items():
             if not entries:
@@ -155,16 +188,34 @@ class SharedWhiteboard:
         return "\n\n".join(parts) if parts else "（白板为空）"
 
     def to_brief_prompt_text(self) -> str:
-        """精简版白板，用于意图生成：仅焦点 + 分歧。"""
+        """精简版白板，用于参与者发言：焦点 + 共识 + 分歧 + 活跃概念。"""
         parts = []
+
+        # 焦点（最后1条）
         focus_entries = self._get_active_entries("current_focus")
         if focus_entries:
             parts.append(f"焦点：{focus_entries[-1].content}")
 
+        # 共识（最后1条，让参与者知道已达成什么）
+        consensus = self._get_active_entries("consensus")
+        if consensus:
+            parts.append(f"已达成共识：{consensus[-1].content}")
+
+        # 分歧（最多2条）
         disagreements = self._get_active_entries("disagreements")
         if disagreements:
             items = " | ".join(e.content for e in disagreements[:2])
             parts.append(f"核心分歧：{items}")
+
+        # 活跃概念（最多3个，只取名称部分）
+        concepts = self._get_active_entries("active_concepts")
+        if concepts:
+            names = []
+            for c in concepts[:3]:
+                name = c.content.split("|")[0].strip() if "|" in c.content else c.content[:20]
+                names.append(name)
+            parts.append(f"关键概念：{', '.join(names)}")
+
         return "\n".join(parts) if parts else ""
 
     def total_chars(self) -> int:
@@ -222,6 +273,7 @@ class SharedWhiteboard:
             "active_concepts": "活跃概念清单",
             "search_materials": "检索素材池",
             "concept_load": "概念负荷状态",
+            "strategist_state": "战略家状态",
         }
 
         # 活跃条目

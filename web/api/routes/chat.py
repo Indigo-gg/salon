@@ -26,9 +26,14 @@ def start_session(session_id: str):
     """Start or resume a dialogue session. Returns immediately; use /stream for SSE."""
     from web.api.manager import create_web_session
 
-    # Check if already running
+    # Check if already running — clean up stale entries first
     if session_id in _active_sessions:
-        return {"status": "already_running", "session_id": session_id}
+        existing = _active_sessions[session_id]
+        thread = existing.get("thread")
+        if thread and thread.is_alive():
+            return {"status": "already_running", "session_id": session_id}
+        # Thread is dead (orchestrator finished) — remove stale entry
+        _active_sessions.pop(session_id, None)
 
     # Check if session is finished (can't restart finished sessions)
     meta_path = Path("data/sessions") / session_id / "metadata.json"
@@ -42,8 +47,16 @@ def start_session(session_id: str):
         raise HTTPException(404, "Session not found")
 
     _active_sessions[session_id] = manager
-    # Start dialogue in background thread
-    thread = threading.Thread(target=manager["run"], daemon=True)
+
+    # Start dialogue in background thread — auto-cleanup on exit
+    def _run_and_cleanup():
+        try:
+            manager["run"]()
+        finally:
+            _active_sessions.pop(session_id, None)
+
+    thread = threading.Thread(target=_run_and_cleanup, daemon=True)
+    manager["thread"] = thread
     thread.start()
     return {"status": "started", "session_id": session_id}
 
@@ -183,4 +196,6 @@ def stop_session(session_id: str):
         event_queue = manager.get("event_queue")
         if event_queue:
             event_queue.put(None)  # Signal SSE stream to close
+        # Remove from active sessions immediately
+        _active_sessions.pop(session_id, None)
     return {"stopped": session_id}

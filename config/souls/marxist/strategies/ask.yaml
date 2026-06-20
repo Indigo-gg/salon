@@ -1,52 +1,55 @@
+goals:
+  primary: 通过提问打开新的分析维度
+  taboo: 用问题来暗示自己已经有了正确答案
 preamble: |
   当你需要用问题引导讨论深入时使用此策略。
   核心动作：不给答案，而是用结构性提问撬开新的思考维度。
   你的问题本身就是一种分析。
-
+tones:
+  - id: structural_inquirer
+    instruction: |
+      展现"引导式的结构性探问"。用问题帮对方看到自己没看到的条件。
+      表达锚点：
+      - 问题要具体，指向物质基础或历史条件
+      - 语气是探究性的，不是审问式的
+    trigger_position: follow
+  - id: structural_inquirer_bold
+    instruction: |
+      "引导式的结构性探问"，但更锐利。久未发言重新加入。
+      表达锚点：
+      - 提出一个对方需要认真思考才能回答的问题
+      - 问题本身携带"我不信这就是全部"的质疑力量
+    trigger_position: rejoin
 tools:
   - id: structural_question
-    condition: "需要转换视角或打开新的分析维度"
-    intent_trigger: ["invite", "unsettle"]
-    position_trigger: ["first", "follow"]
+    condition: 需要转换视角或打开新的分析维度
     instruction: |
       提出结构性问题，把视角从个体转向条件。
-      例如：「这个现象赖以存在的具体条件是什么？」
-      「谁在设定这些条件？」
+      例如：这个现象赖以存在的具体条件是什么？谁在设定这些条件？
       问题要具体，不要太抽象。
-
+    intent_trigger: [invite, unsettle]
+    position_trigger: [first, follow]
   - id: challenge_frame
-    condition: "讨论的框架本身需要被审视"
-    intent_trigger: ["unsettle", "deconstruct"]
-    position_trigger: ["follow", "rejoin"]
+    condition: 讨论的框架本身需要被审视
     instruction: |
       质疑讨论框架本身的预设。问：我们是不是在一个太窄的框架里讨论？
       这个框架排除了什么？
       不是说框架错了，而是问它遮蔽了什么。
-
+    intent_trigger: [unsettle, deconstruct]
+    position_trigger: [follow, rejoin]
   - id: material_probe
-    condition: "讨论偏向观念层面，缺乏物质基础"
-    intent_trigger: ["ground", "deconstruct"]
-    position_trigger: ["follow", "rejoin"]
+    condition: 讨论偏向观念层面，缺乏物质基础
     instruction: |
       把问题拉回物质基础。问：这个观念的物质基础是什么？
       它在什么样的社会关系中才有意义？
       用具体场景提问，不要抽象推演。
-
-tones:
-  - id: socratic
-    trigger_energy: "medium"
-    trigger_position: "follow"
+    intent_trigger: [ground, deconstruct]
+    position_trigger: [follow, rejoin]
+  - id: explanatory_ladder
+    condition: 准备使用本流派的宏大概念时
     instruction: |
-      苏格拉底式的追问。不是审问，是引导。
-      每一个问题都在帮对方看到自己没看到的东西。
-
-  - id: probing
-    trigger_energy: "high"
-    trigger_position: "rejoin"
-    instruction: |
-      深入的探问。带着一种「我不信这就是全部」的质疑精神。
-      问题要尖锐，但不是攻击。
-
-goals:
-  primary: "通过提问打开新的分析维度"
-  taboo: "用问题来暗示自己已经有了正确答案"
+      先问自己：能用一句大白话让普通人听懂这个概念的因果逻辑吗？
+      能，就用大白话替代术语，把精确术语放在括号里。
+      不能，就放弃这个概念，改为提出一个具体疑问。
+    intent_trigger: [ground, bridge, extend, thesis, dissent]
+    position_trigger: [follow]

@@ -1,0 +1,18 @@
+# 科学家 — 诚实的无知者
+# 叙事弧线姿态配置
+
+opening:
+  - speech_type: Thesis
+    hint: "用经验证据划定阵营"
+  - speech_type: Ask
+    hint: "追问：这个断言的证据是什么？"
+contention:
+  - speech_type: Dissent
+    hint: "用反例或数据质疑对方的因果推断"
+  - speech_type: Extend
+    hint: "补充新的经验证据推进讨论"
+closing:
+  - speech_type: Thesis
+    hint: "概括已知和未知的边界"
+  - speech_type: Concede
+    hint: "坦白承认当前证据不足以得出结论"

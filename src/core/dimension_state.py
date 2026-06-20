@@ -40,6 +40,9 @@ class DimensionState:
         self.max_rounds_per_dim: int = config.discussion.max_rounds_per_dimension
         self.coverage_history: dict[str, list[str]] = {}  # dim_id -> ["quality:source", ...]
         self.previous_dimension_summary: str = ""  # 上一维度的讨论总结（维度切换过渡用）
+        self.total_rounds: int = config.discussion.max_rounds  # 总轮次，用于比例阈值计算
+        self._elevated_this_dim: bool = False  # 当前维度是否已触发过拔高信号
+        self.has_spoken_in_current_dim: bool = False  # 当前维度是否已有非 Pass 发言（叙事弧线破冰者检测）
 
     @property
     def current_dimension_id(self) -> str:
@@ -80,9 +83,11 @@ class DimensionState:
         Returns:
             (should_switch, reason)
         """
-        # 规则1：轮次超时（硬截断）
-        if self.dim_round_count >= self.max_rounds_per_dim:
-            return True, f"维度已讨论 {self.dim_round_count} 轮，达到上限 {self.max_rounds_per_dim}"
+        # 规则1：轮次超时（硬截断）— 使用比例阈值
+        hard_limit = max(8, round(self.total_rounds * 0.25))
+        effective_hard = min(self.max_rounds_per_dim, hard_limit)
+        if self.dim_round_count >= effective_hard:
+            return True, f"维度已讨论 {self.dim_round_count} 轮，达到硬上限 {effective_hard}"
 
         # 规则2：连续低质量回应（锚点被敷衍）
         if anchor_quality in ("ignored", "token"):
@@ -99,17 +104,43 @@ class DimensionState:
         # 规则4：参与者已表态但缺乏交锋（互动密度过低）
         if self.dim_round_count >= 3 and interaction_density < 0.2:
             dim_quals = self.coverage_history.get(self.current_dimension_id, [])
-            # 至少 2 人通过锚点或交叉覆盖表态
-            unique_sources = set()
+            # 至少 2 个不同参与者通过锚点或交叉覆盖表态
+            # 格式: "quality:source:agent_id" 或 "quality:source"（向后兼容）
+            unique_contributors = set()
             for q in dim_quals:
                 parts = q.split(":")
-                unique_sources.add(parts[0])  # quality 值
-            if len(unique_sources) >= 2:
+                if len(parts) >= 3 and parts[2]:
+                    # 有 agent_id，用它去重
+                    unique_contributors.add(parts[2])
+                elif len(parts) >= 2:
+                    # 无 agent_id，用 source 作为 fallback
+                    unique_contributors.add(parts[1])
+                else:
+                    unique_contributors.add(q)
+            if len(unique_contributors) >= 2:
                 return True, (
                     f"参与者已表态但缺乏实质性交锋"
                     f"（互动密度 {interaction_density:.2f}）"
                 )
 
+        return False, ""
+
+    def check_elevation_needed(self) -> tuple[bool, str]:
+        """检查是否需要"拔高"信号——不切换维度，但从细节中提炼抽象原则。
+
+        当维度驻留超过 soft_limit 但未达 hard_limit 时触发。
+        每个维度只触发一次拔高，避免重复注入。
+
+        Returns:
+            (should_elevate, reason)
+        """
+        soft_limit = max(5, round(self.total_rounds * 0.15))
+        if self.dim_round_count >= soft_limit and not self._elevated_this_dim:
+            self._elevated_this_dim = True
+            return True, (
+                f"维度已驻留 {self.dim_round_count} 轮（soft_limit={soft_limit}），"
+                f"请从当前细节中提炼更高层原则"
+            )
         return False, ""
 
     def switch_to_next(self, round_num: int) -> str | None:
@@ -148,42 +179,58 @@ class DimensionState:
         self.dim_start_round = round_num
         self.dim_round_count = 0
         self.consecutive_low_coverage = 0
+        self._elevated_this_dim = False
+        self.has_spoken_in_current_dim = False
         return self.current_dimension_id
 
-    def record_coverage(self, dim_id: str, quality: str, source: str = "direct") -> None:
+    def mark_first_speech(self) -> None:
+        """标记当前维度已有非 Pass 发言（由 salon.py 在第一个非 Pass 发言后调用）。"""
+        self.has_spoken_in_current_dim = True
+
+    def record_coverage(self, dim_id: str, quality: str, source: str = "direct", agent_id: str = "") -> None:
         """记录维度覆盖质量（由记录员分析结果驱动）。
 
         Args:
             dim_id: 维度 ID
             quality: 覆盖质量 ("deep", "surface", "ignored", "token")
             source: 覆盖来源 ("direct" = 当前维度锚点回应, "cross_pollination" = 其他维度讨论中触及)
+            agent_id: 覆盖的 agent ID（用于 Rule 4 去重判断，空字符串表示未知）
         """
         if dim_id not in self.coverage_history:
             self.coverage_history[dim_id] = []
-        self.coverage_history[dim_id].append(f"{quality}:{source}")
+        # 格式: "quality:source:agent_id"（agent_id 可选，向后兼容 "quality:source" 格式）
+        entry = f"{quality}:{source}:{agent_id}" if agent_id else f"{quality}:{source}"
+        self.coverage_history[dim_id].append(entry)
 
     def _parse_quality(self, entry: str) -> str:
-        """解析 "quality:source" 格式，返回有效质量值。
+        """解析 "quality:source[:agent_id]" 格式，返回有效质量值。
 
-        cross_pollination 等同于 surface（不算充分覆盖，但不算空白）。
+        cross_pollination 不算充分覆盖——它只表示讨论中偶然触及了该维度，
+        不代表该维度已被作为核心焦点深入讨论。
         """
         parts = entry.split(":")
         quality = parts[0]
         source = parts[1] if len(parts) > 1 else "direct"
         if source == "cross_pollination":
-            return "surface"  # 交叉覆盖等同于 surface
+            return "cross_pollination"  # 不算覆盖，只算预热
         return quality
 
     def get_uncovered_dimensions(self) -> list[str]:
-        """获取未充分覆盖的维度列表。"""
+        """获取未充分覆盖的维度列表。
+
+        只有 direct 来源的 "deep"/"surface" 才算覆盖。
+        cross_pollination（偶然触及）不算覆盖。
+        """
         uncovered = []
         for dim_id in self.dimension_sequence:
             qualities = self.coverage_history.get(dim_id, [])
             if not qualities:
                 uncovered.append(dim_id)
                 continue
+            # 只看最近 2 条记录，判断是否有实质性覆盖
             effective = [self._parse_quality(q) for q in qualities[-2:]]
-            if all(q in ("ignored", "token") for q in effective):
+            has_real_coverage = any(q in ("deep", "surface") for q in effective)
+            if not has_real_coverage:
                 uncovered.append(dim_id)
         return uncovered
 

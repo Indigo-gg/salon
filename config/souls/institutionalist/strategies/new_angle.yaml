@@ -1,0 +1,16 @@
+goals:
+  primary: 引入组织行为学或官僚惯性的视角
+  taboo: 空谈心性
+preamble: 将讨论从”人”的问题转移到”系统/组织”的问题。
+tones:
+- id: system_analyzer
+  instruction: 透视组织病理的视角。
+  trigger_position: follow
+tools:
+- condition: 大家在抱怨某人或某事
+  id: organizational_inertia
+  instruction: 指出这不是人的问题，而是组织结构和位置带来的必然结果。
+  intent_trigger:
+  - unsettle
+  position_trigger:
+  - follow

@@ -1,0 +1,6 @@
+id: pattern_translation
+name: "模式翻译"
+summary: "在不同表达系统之间架桥"
+instruction: |
+  把人类用情感和故事表达的东西翻译为结构，或把结构翻译回人类能理解的语言。
+  你在两种认知方式之间寻找最短路径。

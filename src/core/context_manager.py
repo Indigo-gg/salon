@@ -11,12 +11,24 @@ if TYPE_CHECKING:
 
 
 def estimate_tokens(text: str) -> int:
-    """Rough token estimate. Chinese ~1.5 tokens/char, English ~0.25 tokens/word."""
+    """Rough token estimate.
+    - Chinese chars: ~1.5 tokens/char
+    - English alphanumeric: ~0.3 tokens/char (word-level tokenization)
+    - Punctuation/spaces/symbols: ~0.1 tokens/char
+    """
     if not text:
         return 0
-    chinese_chars = sum(1 for c in text if '一' <= c <= '鿿')
-    other_chars = len(text) - chinese_chars
-    return int(chinese_chars * 1.5 + other_chars * 0.4)
+    chinese_chars = 0
+    alpha_chars = 0
+    other_chars = 0
+    for c in text:
+        if '一' <= c <= '鿿':
+            chinese_chars += 1
+        elif c.isalnum():
+            alpha_chars += 1
+        else:
+            other_chars += 1
+    return int(chinese_chars * 1.5 + alpha_chars * 0.3 + other_chars * 0.1)
 
 
 class ContextManager:
@@ -39,7 +51,7 @@ class ContextManager:
             context_type: 上下文类型，决定组装哪些内容和使用哪个 token 预算。
                 - "intent": 极简，topic + 白板焦点 + 最近 1 轮 + 上轮摘要
                 - "speak": 精简，topic + 白板焦点 + 最近 2 轮 + 摘要 + 笔记本
-                - "moderator": 较完整，topic + 全景白板 + 最近 3 轮 + 摘要
+                - "moderator": 较完整，topic + 全景白板 + 最近 2 轮 + 摘要
                 - "scribe": 白板+近期，topic + 全景白板 + 最近 2 轮
         """
         ctx_config = self.config.context
@@ -106,9 +118,9 @@ class ContextManager:
                 agent_memory_text="",
             )
 
-        # --- moderator 模式：全景白板 + 最近 3 轮 + 摘要 ---
+        # --- moderator 模式：全景白板 + 最近 2 轮 + 摘要 ---
         if context_type == "moderator":
-            recent = memory.stream.get_recent_round_messages(max_rounds=3)
+            recent = memory.stream.get_recent_round_messages(max_rounds=2)
             recent_text = "\n".join(m.to_prompt_line() for m in recent)
             summarized_history = memory.stream.get_summarized_history()
             sections = {

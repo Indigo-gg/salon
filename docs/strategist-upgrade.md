@@ -700,3 +700,4 @@ LLM 增量层（低成本，schema 微调）:
 | 违禁词误报 | agent 被错误惩罚 | ban_violations 需要人工抽检 | 移除惩罚注入，仅保留 ban 指令 |
 | 维度过早强制切换 | 打断深入讨论 | `max_rounds_per_dimension` 默认值设为 5（较宽松） | 调大阈值或禁用硬规则 |
 | per-agent CoT 过长 | 超出 token 预算 | ban 指令控制在 100 字以内 | 移除 ban 相关的额外思考步骤 |
+| **DimensionDiscipline 与叙事弧线冲突** | `max_rounds_per_dim=5` 可能在"交锋"高潮强制切换维度 | 默认值调整为 7-8，给交锋阶段留空间；或与弧线阶段联动（详见 `narrative-arc-design.md` 第五章） | 禁用硬规则，完全依赖战略家判断 |

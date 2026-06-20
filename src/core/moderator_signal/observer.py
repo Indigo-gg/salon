@@ -137,6 +137,35 @@ class SignalObserver:
 
         logger.info(f"SignalObserver initialized: short_hl={short_half_life}, long_hl={long_half_life}")
 
+    def reset(self) -> None:
+        """重置所有 EMA 状态、计数器和缓存。用于新 session 开始时清除上一个 session 的残余。"""
+        # 重置 EMA（恢复到初始值）
+        self._ema_short = {
+            "direction": EMA(self.short_hl, 0.5),
+            "height": EMA(self.short_hl, 0.3),
+            "speed": EMA(self.short_hl, 0.3),
+            "formation": EMA(self.short_hl, 0.5),
+        }
+        self._ema_long = {
+            "direction": EMA(self.long_hl, 0.5),
+            "height": EMA(self.long_hl, 0.3),
+            "speed": EMA(self.long_hl, 0.3),
+            "formation": EMA(self.long_hl, 0.5),
+        }
+        # 重置计数器
+        self._consecutive_dive = 0
+        self._consecutive_surface = 0
+        # 重置 LLM 缓存
+        self._llm_emotional_temperature = 0.5
+        self._llm_perceived_tension = "moderate"
+        self._temp_ema = None
+        # 重置信号缓存
+        self._last_raw = None
+        # 重置状态
+        self.state = StateVector()
+        self.control = ControlSignals()
+        logger.info("SignalObserver reset")
+
     def update(self, raw: RawSignals) -> ControlSignals:
         """接收原始信号，更新状态向量，返回控制信号。"""
         self._last_raw = raw

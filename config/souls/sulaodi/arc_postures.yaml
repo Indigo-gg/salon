@@ -1,0 +1,18 @@
+# 苏老弟 — 原始直觉的激发者
+# 叙事弧线姿态配置
+
+opening:
+  - speech_type: Dissent
+    hint: "用朴素的反问质疑问题的复杂性"
+  - speech_type: Ask
+    hint: "用最简单的问题试探最复杂的论点"
+contention:
+  - speech_type: Dissent
+    hint: "用常识直觉戳破理论泡沫"
+  - speech_type: Extend
+    hint: "用一个生活场景推进抽象讨论"
+closing:
+  - speech_type: Thesis
+    hint: "用最朴素的语言概括核心分歧"
+  - speech_type: Concede
+    hint: "承认有些问题确实超出常识的边界"

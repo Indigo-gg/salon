@@ -388,7 +388,7 @@ _REPLAY_PAGE = """\
 </div>
 <script>
 const COLORS={moderator:'#6c5ce7',participant:'#0984e3',scribe:'#00b894',system:'#636e72',human:'#d63031'};
-const LABELS={Extend:'延伸',Dissent:'反驳',New_Angle:'新角度',Clarify:'澄清',Ask:'提问',Pass:'跳过',system_notice:'通知',question:'提问'};
+const LABELS={Extend:'延伸',Dissent:'反驳',New_Angle:'新角度',Clarify:'澄清',Ask:'提问',Pass:'跳过',system_notice:'通知',question:'提问',strategy_decision:'战略决策'};
 let memData={};
 let activeAgent=null;
 let messages=[];
@@ -413,7 +413,24 @@ function renderConversation(){
     const r=m.round;
     if(r!==curRound){curRound=r;html+='<div class="round-divider"><span>第 '+r+' 轮</span></div>';}
     const color=COLORS[m.agent_role]||COLORS.participant;
-    const content=escapeHtml(m.content);
+    let content=m.content;
+    if(m.speech_type==='strategy_decision'){
+      try{
+        const data=JSON.parse(content);
+        const STRATEGY_KEYS={moderator_notice:'场控通知',grounding_needed:'需资料支撑',preferred_agents:'推荐发言者',anchor_coverage:'覆盖锚点',current_question:'讨论问题',discussion_intent:'讨论意图',thinking_hints:'思考提示',agenda_updates:'议程更新',anchor_question:'抛出问题',cot_template:'思维链模板'};
+        let parts=[];
+        for(const[k,v]of Object.entries(data)){
+          if(v!==null&&v!==false&&v!==""&&!(Array.isArray(v)&&v.length===0)){
+            const label=STRATEGY_KEYS[k]||k;
+            const vStr=Array.isArray(v)?v.join(', '):String(v);
+            parts.push('<div><strong style="color:#e5a937">'+escapeHtml(label)+':</strong> '+escapeHtml(vStr)+'</div>');
+          }
+        }
+        content='<div style="background:rgba(0,0,0,0.05);padding:10px;border-radius:4px;font-size:13px;line-height:1.6;margin-top:4px;">'+parts.join('')+'</div>';
+      }catch(e){content=escapeHtml(content);}
+    }else{
+      content=escapeHtml(content);
+    }
     if(m.agent_role==='system'){
       html+='<div class="msg system"><div class="msg-head"><span class="msg-name">📢 '+escapeHtml(m.agent_name)+'</span></div><div class="msg-body">'+content+'</div></div>';
     }else{

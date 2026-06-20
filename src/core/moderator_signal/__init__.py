@@ -61,6 +61,14 @@ class ModeratorSignalSystem:
         self._last_control: ControlSignals | None = None
         logger.info("ModeratorSignalSystem initialized")
 
+    def reset(self) -> None:
+        """重置所有状态。用于新 session 开始时清除上一个 session 的残余。"""
+        self.observer.reset()
+        self._prev_token_dist = None
+        self._last_raw = None
+        self._last_control = None
+        logger.info("ModeratorSignalSystem reset")
+
     def compute_raw(
         self,
         round_num: int,

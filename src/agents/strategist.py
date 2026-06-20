@@ -16,11 +16,11 @@ from pydantic import BaseModel, Field
 
 from src.agents.base import BaseAgent, DiscussionContext
 from src.config import SalonConfig
-from src.llm.prompts import build_speak_prompt
+from src.llm.prompts import build_strategist_prompt
 from src.models import AnchorCoverageCheck
 
 if TYPE_CHECKING:
-    from src.core.agenda_graph import AgendaGraph, NodeStatus
+    from src.core.agenda_graph import AgendaGraph
     from src.llm.client import LLMClient
 
 logger = logging.getLogger(__name__)
@@ -73,9 +73,16 @@ class StrategyOutput(BaseModel):
         description="本轮锚定问题——具体、有争议、与当前维度直接对齐"
     )
 
-    # CoT 模板（纯内容生成）
+    # 当前问题（与 V2 对齐，作为参与者的发言约束）
+    current_question: str = Field(
+        default="",
+        description="当前要讨论的具体问题。必须是可回答的、有争议空间的。"
+    )
+
+    # CoT 模板（已废弃，保留兼容）
     cot_template: str = Field(
-        description="注入发言者思考过程的强制模板"
+        default="",
+        description="[已废弃] 保留向后兼容。参与者自主决定思考方式。"
     )
 
     # 主持人通知（纯内容生成）
@@ -87,11 +94,11 @@ class StrategyOutput(BaseModel):
     # 建议性字段（代码可覆盖）
     grounding_needed: bool = Field(
         default=False,
-        description="建议：当前讨论是否需要用具体场景来推进"
+        description="留 False，由系统根据客观数据自动判断。"
     )
     preferred_agents: list[str] = Field(
         default_factory=list,
-        description="建议：本轮最适合发言的参与者 agent ID"
+        description="建议优先发言的参与者 agent ID（提升排序优先级，不限制其他人发言）。可以留空。"
     )
 
     # 评估字段（供代码交叉验证，不直接驱动状态转移）
@@ -144,10 +151,10 @@ class StrategyOutputV2(BaseModel):
         ]},
     )
 
-    thinking_hints: list[str] = Field(
-        default_factory=list,
-        description="条件性思考提示，以角色内心声音的形式注入。仅在检测到问题时填写。"
-        "例如：'你可能注意到自己最近三次发言都在用同一种论证方式'。留空表示不需要提示。"
+    thinking_hints: list[str] | None = Field(
+        default=None,
+        description="仅在检测到具体问题时填写。格式为中立的系统观察（如'本角色最近三轮论证模式单一'），"
+        "不是内心独白。留 null 表示不需要提示。"
     )
 
     agenda_updates: list[AgendaUpdate] = Field(
@@ -167,12 +174,17 @@ class StrategyOutputV2(BaseModel):
 
     preferred_agents: list[str] = Field(
         default_factory=list,
-        description="建议：本轮最适合发言的参与者 agent ID"
+        description="建议优先发言的参与者 agent ID（提升排序优先级，不限制其他人发言）。可以留空。"
     )
 
     anchor_coverage: AnchorCoverageCheck | None = Field(
         default=None,
         description="上一轮问题的回应评估（供代码交叉验证）"
+    )
+
+    topic_relevance: float = Field(
+        ge=0.0, le=1.0, default=0.5,
+        description="当前讨论与原始话题的关联度。0=完全无关，0.5=讨论衍生问题，1=直接讨论原始话题"
     )
 
 
@@ -231,6 +243,9 @@ class TopicStrategist(BaseAgent):
         self._roadmap: DiscussionRoadmap | None = None
         self._last_anchor_question: str = ""
         self._last_dimension_id: str = ""
+        # anchor_coverage 缓冲状态
+        self._consecutive_poor_coverage: int = 0  # 连续低覆盖轮次
+        self._consecutive_escalation: int = 0     # 连续升级次数
 
     @property
     def roadmap(self) -> DiscussionRoadmap | None:
@@ -266,8 +281,49 @@ class TopicStrategist(BaseAgent):
         else:
             pacing_hint = "轮次充裕（>20轮），建议 3-4 个维度，每个维度可以深入 5-8 轮。有足够空间让不同视角充分碰撞。"
 
+        # 第一步：分解话题为独立子问题（只考虑覆盖性，不考虑可讨论性）
+        decompose_prompt = f"""给定讨论话题：{topic}
+
+请将这个话题分解为 3-5 个独立的子问题。
+要求：每个子问题必须是原题的一个不可省略的方面。
+不要考虑"是否容易讨论"，只考虑"是否完整覆盖了原题"。
+
+特别注意：如果话题包含两个或多个明显不同的方面（如"是什么"和"怎么办"），
+每个方面都必须被独立列为子问题。
+
+输出格式（纯文本列表）：
+- 子问题 1: ...
+- 子问题 2: ...
+- ..."""
+
+        decompose_messages = [
+            {
+                "role": "system",
+                "content": f"你是议题分析专家。请将话题分解为完整的子问题集合。语言：{language}",
+            },
+            {"role": "user", "content": decompose_prompt},
+        ]
+
+        try:
+            sub_questions_text = llm.chat(decompose_messages)
+            logger.info(f"[Strategist] 子问题分解完成: {sub_questions_text[:200]}...")
+        except Exception as e:
+            logger.warning(f"[Strategist] 子问题分解失败，使用单步生成: {e}")
+            sub_questions_text = ""
+
+        # 第二步：从子问题生成路线图
+        sub_q_section = ""
+        if sub_questions_text:
+            sub_q_section = f"""
+=== 子问题分解（第一步产出，供参考）===
+{sub_questions_text}
+
+请基于以上子问题，设计 3-4 个讨论维度。每个维度应该覆盖一个或多个子问题。
+确保所有子问题都被至少一个维度覆盖。"""
+
         action = f"""给定讨论话题：{topic}
 总轮次：{total_rounds}
+{sub_q_section}
 
 请将这个话题拆解为 3-4 个**不可放弃**的讨论维度。
 
@@ -341,6 +397,10 @@ class TopicStrategist(BaseAgent):
         last_anchor_coverage: AnchorCoverageCheck | None = None,
         language: str = "zh",
         previous_dimension_summary: str = "",
+        should_elevate: bool = False,
+        elevate_reason: str = "",
+        recent_notices: list[str] | None = None,
+        coverage_ratio: float = 0.0,
     ) -> StrategyOutput | None:
         """每轮战略决策——对照路线图检查进度，决定下一步。
 
@@ -364,7 +424,7 @@ class TopicStrategist(BaseAgent):
         rounds_left = total_rounds - round_num
         roadmap_text = self._format_roadmap()
 
-        # 节奏阶段判断
+        # 节奏阶段判断（结合轮次进度和实际维度覆盖率）
         progress = round_num / total_rounds
         if progress <= 0.3:
             phase_hint = (
@@ -384,6 +444,16 @@ class TopicStrategist(BaseAgent):
                 "如果所有维度都已覆盖，可以进入收敛总结。"
             )
 
+        # 覆盖率修正：让 phase_hint 感知实际维度覆盖进度
+        if coverage_ratio > 0:
+            cov_pct = int(coverage_ratio * 100)
+            if coverage_ratio >= 0.8 and progress < 0.7:
+                phase_hint += f"\n【覆盖率修正】已有 {cov_pct}% 的维度被覆盖，进度超前。可以开始收敛或深入未充分讨论的维度。"
+            elif coverage_ratio <= 0.3 and progress >= 0.5:
+                phase_hint += f"\n【覆盖率修正】仅 {cov_pct}% 的维度被覆盖，进度落后。请优先切换到未覆盖维度，加速覆盖。"
+            elif coverage_ratio <= 0.5 and progress >= 0.7:
+                phase_hint += f"\n【覆盖率修正】仅 {cov_pct}% 的维度被覆盖，但轮次已过 {int(progress * 100)}%。必须立即切换到未覆盖维度。"
+
         # 每维度建议轮次
         dim_count = len(self._roadmap.mandatory_dimensions) if self._roadmap else 4
         rounds_per_dim = max(2, total_rounds // (dim_count + 1))  # +1 留给收尾
@@ -397,14 +467,29 @@ class TopicStrategist(BaseAgent):
                 "ignored": "完全没回应",
                 "unknown": "未知",
             }
+            # 缓冲逻辑：连续低覆盖才升级，最多升级 2 次
+            is_poor = last_anchor_coverage.quality in ("token", "ignored")
+            if is_poor:
+                self._consecutive_poor_coverage += 1
+            else:
+                self._consecutive_poor_coverage = 0
+                self._consecutive_escalation = 0
+
+            should_escalate = (
+                self._consecutive_poor_coverage >= 2
+                and self._consecutive_escalation < 2
+            )
+            if should_escalate:
+                self._consecutive_escalation += 1
+
+            escalate_text = "是（连续低覆盖，建议换方式提问）" if should_escalate else "否"
+
             coverage_text = f"""
 === 上一轮锚定问题回应检查 ===
 锚定问题：{last_anchor_question}
-是否被回应：{"是" if last_anchor_coverage.was_addressed else "否"}
 回应质量：{quality_map.get(last_anchor_coverage.quality, last_anchor_coverage.quality)}
 谁回应了：{', '.join(last_anchor_coverage.who_addressed) if last_anchor_coverage.who_addressed else '无人'}
-证据：{last_anchor_coverage.evidence or '无'}
-需要升级约束：{"是" if last_anchor_coverage.needs_escalation else "否"}"""
+需要升级：{escalate_text}"""
 
         # 获取当前维度信息（由代码状态机决定，注入 prompt）
         current_dim = self._get_current_dimension_info()
@@ -419,18 +504,45 @@ class TopicStrategist(BaseAgent):
 请从上一维度的讨论立场出发，思考当前维度的问题。在锚定问题和 CoT 模板中
 体现两个维度之间的自然关联，让讨论像呼吸一样过渡而非硬切。"""
 
-        action = f"""你是本次讨论的议题战略家。你的职责是为当前讨论维度生成引导性内容。
+        # 拔高信号：要求从细节中提炼抽象原则
+        elevation_text = ""
+        if should_elevate:
+            elevation_text = f"""
+=== ⚠️ 拔高信号（代码触发）===
+{elevate_reason}
 
-=== 讨论路线图（开局锁定，不可修改）===
+当前维度已讨论多轮，讨论可能过度聚焦于操作细节。你的锚定问题必须：
+1. 从当前的具体讨论中提炼出一个更抽象的原则或模式
+2. 用这个原则作为桥梁，让参与者从"怎么做"回到"为什么这么做"
+3. 不要再追问操作细节——要追问底层逻辑
+
+例如：如果讨论一直在"短信 vs 广播"上打转，你的问题应该是：
+"在信息传递的所有方式中，什么原则决定了哪种方式在什么场景下有效？"
+而不是："短信和广播哪个更好？" """
+
+        # 近期 notice 去重
+        notice_dedup_text = ""
+        if recent_notices:
+            notice_list = "\n".join(f"  - {n}" for n in recent_notices)
+            notice_dedup_text = f"""
+=== 近期主持人通知（避免重复）===
+{notice_list}
+
+⚠️ 你的 moderator_notice 必须与以上内容不同。如果需要继续强调同一方向，
+必须换一种具体的切入点——例如从"关联场景"换为"用一个具体经历来说明"。"""
+
+        action = f"""=== 讨论路线图（开局锁定，不可修改）===
 {roadmap_text}
 
 === 当前维度（由代码状态机决定，不可修改）===
 {current_dim}
 {prev_dim_text}
+{elevation_text}
 
 === 记录员本轮分析 ===
 {round_analysis_text}
 {coverage_text}
+{notice_dedup_text}
 
 === 当前状态 ===
 轮次：{round_num} / {total_rounds}（剩余 {rounds_left} 轮）
@@ -440,64 +552,17 @@ class TopicStrategist(BaseAgent):
 === 节奏提示 ===
 {phase_hint}
 
-## 重要：你不需要决定
-- ❌ 是否切换维度（代码已决定）
-- ❌ 当前是哪个维度（代码已告诉你）
-- ❌ 讨论阶段（代码已决定）
+你的职责：
 
-你需要做：
+1. **anchor_question + current_question**：生成本轮的核心问题。必须与当前维度的 core_question 直接对齐。严禁生成"你怎么看"——必须针对具体的分歧和代价进行对立式提问。如果上一轮问题被忽略或敷衍，换一种提问方式。
 
-1. **生成锚定问题**（核心职责——你不是记录员，你是挑事者）：
-   - 必须与当前维度的 core_question 直接对齐
-   - 【刺破框架】如果发言者都在同一个前提下打转，你的问题必须质疑该前提。
-     （例："你们似乎都默认了系统必须是中心化的，如果去中心化才是唯一解呢？"）
-   - 【逼问代价】任何方案都有代价。强制发言者直面最核心的权衡（Trade-off）。
-     （例："方案A获得了效率但牺牲了隐私，方案B反之。在这个话题语境下，必须牺牲哪一个？"）
-   - 【代入利益攸关方】无论话题多宏观，必须将其影响降维到该话题的"核心受影响实体"上。
-     - 社会话题 → 落到最底层的从业者/受影响群体的处境
-     - 技术话题 → 落到运维/使用该系统的工程师或用户的实际体验
-     - 商业话题 → 落到具体公司/消费者/竞争者的利益
-     - 人文话题 → 落到具体个体的存在体验和意义感
-   - 不要问"你怎么看"——要问"凭什么"、"代价是什么"、"如果前提崩溃了呢"
-   - 如果上一轮锚定问题被忽略或敷衍，换一种更尖锐的提问方式
+2. **moderator_notice**：场控通知（留空则不发）。grounding_needed 留 False，由系统自动判断。
 
-3. **生成 CoT 模板**：
-   - 这个模板会注入到发言者的思考过程中
-   - 强制发言者在说话之前先思考当前维度的核心问题
-   - 如果讨论正在滑向纯技术/政策分析，在 CoT 中加入"痛感链接"约束
-   - 模板格式见下方
+3. **preferred_agents**：建议优先发言的参与者 ID（提升发言排序优先级，不限制其他人发言）。可以留空。
 
-4. **决定主持人通知**：
-   - 如果讨论充斥术语和政策黑话，grounding_needed = True
-   - "具体化"的含义不是"给政策实施细节"，而是"用隐喻或一个具体个体的命运来展示理论"
-   - 如果讨论正在深入且有产出，不要打断
-   - moderator_notice 留空则主持人不发通知
+4. **anchor_coverage**：评估上一轮问题的回应质量。"""
 
-5. **选人建议**（preferred_agents）：
-   - 指出 1-2 个最适合展开当前维度的参与者
-   - 不要总是选同一个人
-
-CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
-
-【必答题】当前维度：{{维度标签}}
-核心问题：{{维度核心问题}}
-
-从我的视角看，这个问题的关键是：____
-我之前在这个维度上已经说过：____（避免重复）
-本轮我可以推进的新方向（我必须点出当前方案的代价，或提出一个颠覆性视角）：____
-
-（最后自我审查：我的发言是否只是正确的废话？如果我把这段话念给最关心这个话题的人听，他们会有所启发吗？）____
-
-完成以上思考后，再生成正式发言。
-发言风格要求：犀利、清晰。如果是人文社会话题，要有温度；如果是硬科技商业话题，要刀刀见血，禁止泛泛而谈。
-
-你不做：
-- 决定是否切换维度（代码状态机已决定）
-- 选谁发言（你只提建议）
-- 评判哪个观点对错
-- 修改路线图（它是开局锁定的）"""
-
-        messages = build_speak_prompt(
+        messages = build_strategist_prompt(
             agent_name=self.name,
             soul_text=self.soul.get_full_prompt(),
             topic=context.topic,
@@ -512,9 +577,12 @@ CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
             result = llm.chat_structured(messages, StrategyOutput)
             if result:
                 self._last_anchor_question = result.anchor_question
+                # 同步 current_question（如果 LLM 没填，用 anchor_question 兜底）
+                if not result.current_question:
+                    result.current_question = result.anchor_question
                 logger.info(
                     f"[Strategist] 战略决策: "
-                    f"grounding={result.grounding_needed}, "
+                    f"question={result.current_question[:50]}..., "
                     f"preferred={result.preferred_agents}"
                 )
             return result
@@ -606,6 +674,12 @@ CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
         last_anchor_coverage: AnchorCoverageCheck | None = None,
         language: str = "zh",
         previous_dimension_summary: str = "",
+        should_elevate: bool = False,
+        elevate_reason: str = "",
+        recent_notices: list[str] | None = None,
+        coverage_ratio: float = 0.0,
+        compass_history: list[dict] | None = None,
+        arc_phase_hint: str = "",
     ) -> StrategyOutputV2 | None:
         """V2 战略决策——议程图驱动，替代 cot_template。
 
@@ -637,7 +711,7 @@ CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
         current_question = current_node.question if current_node else "（无当前问题）"
         current_status = agenda_graph.get_status_summary()
 
-        # 节奏阶段判断
+        # 节奏阶段判断（结合轮次进度和实际维度覆盖率）
         progress = round_num / total_rounds
         if progress <= 0.3:
             phase_hint = "讨论前段。可以深入探索当前问题，让角色充分亮明立场。"
@@ -646,24 +720,76 @@ CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
         else:
             phase_hint = "讨论后段。剩余轮次有限，优先覆盖未讨论的问题。"
 
-        # 覆盖质量
+        # 覆盖率修正
+        if coverage_ratio > 0:
+            cov_pct = int(coverage_ratio * 100)
+            if coverage_ratio >= 0.8 and progress < 0.7:
+                phase_hint += f"\n【覆盖率修正】已有 {cov_pct}% 的问题被覆盖，进度超前。可以开始收敛或深入未充分讨论的问题。"
+            elif coverage_ratio <= 0.3 and progress >= 0.5:
+                phase_hint += f"\n【覆盖率修正】仅 {cov_pct}% 的问题被覆盖，进度落后。请优先推进到未覆盖问题。"
+            elif coverage_ratio <= 0.5 and progress >= 0.7:
+                phase_hint += f"\n【覆盖率修正】仅 {cov_pct}% 的问题被覆盖，但轮次已过 {int(progress * 100)}%。必须立即推进到未覆盖问题。"
+
+        # 覆盖质量（带缓冲逻辑）
         coverage_text = ""
         if last_anchor_coverage:
             quality_map = {
                 "deep": "深入回应", "surface": "表面回应",
                 "token": "敷衍", "ignored": "完全没回应", "unknown": "未知",
             }
+            # 缓冲逻辑：连续低覆盖才升级，最多升级 2 次
+            is_poor = last_anchor_coverage.quality in ("token", "ignored")
+            if is_poor:
+                self._consecutive_poor_coverage += 1
+            else:
+                self._consecutive_poor_coverage = 0
+                self._consecutive_escalation = 0
+
+            should_escalate = (
+                self._consecutive_poor_coverage >= 2
+                and self._consecutive_escalation < 2
+            )
+            if should_escalate:
+                self._consecutive_escalation += 1
+
+            escalate_text = "是（连续低覆盖，建议换方式提问）" if should_escalate else "否"
+
             coverage_text = f"""
 === 上一轮问题回应检查 ===
 问题：{last_anchor_question}
 回应质量：{quality_map.get(last_anchor_coverage.quality, last_anchor_coverage.quality)}
 谁回应了：{', '.join(last_anchor_coverage.who_addressed) if last_anchor_coverage.who_addressed else '无人'}
-需要升级：{"是" if last_anchor_coverage.needs_escalation else "否"}"""
+需要升级：{escalate_text}"""
 
         # 上一维度总结
         prev_dim_text = ""
         if previous_dimension_summary:
             prev_dim_text = f"\n\n=== 上一问题讨论总结 ===\n{previous_dimension_summary}"
+
+        # 拔高信号
+        elevation_text = ""
+        if should_elevate:
+            elevation_text = f"""
+
+=== ⚠️ 拔高信号（代码触发）===
+{elevate_reason}
+
+讨论可能过度聚焦于操作细节。你的 current_question 必须：
+1. 从当前的具体讨论中提炼出一个更抽象的原则或模式
+2. 用这个原则作为桥梁，让参与者从"怎么做"回到"为什么这么做"
+3. 不要再追问操作细节——要追问底层逻辑"""
+
+        # 近期 notice 去重
+        notice_dedup_text = ""
+        if recent_notices:
+            notice_list = "\n".join(f"  - {n}" for n in recent_notices)
+            notice_dedup_text = f"""
+
+=== 近期主持人通知（避免重复）===
+{notice_list}
+
+⚠️ 你的 moderator_notice 必须与以上内容不同。如果需要继续强调同一方向，
+必须换一种具体的切入点。"""
 
         # 议程图节点列表
         node_list = []
@@ -672,71 +798,103 @@ CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
             for nid in stage.nodes:
                 node = agenda_graph.nodes.get(nid)
                 if node:
-                    marker = "→ " if node.status == NodeStatus.ACTIVE else "  "
+                    marker = "→ " if node.status.value == "active" else "  "
                     node_list.append(f"{marker}[{node.status.value}] {node.question}")
 
-        action = f"""你是本次讨论的议题战略家。你的职责是维护议程图并为当前问题生成引导性内容。
+        # 维度覆盖状态（让战略家看到全局进度）
+        dim_coverage_lines = []
+        for stage in agenda_graph.stages:
+            stage_nodes = [
+                agenda_graph.nodes[nid]
+                for nid in stage.nodes
+                if nid in agenda_graph.nodes
+            ]
+            covered = sum(
+                1 for n in stage_nodes
+                if n.status.value in ("covered", "well_covered")
+            )
+            total = len(stage_nodes)
+            active = any(n.status.value == "active" for n in stage_nodes)
+            if active:
+                status = "🔵 讨论中"
+            elif covered == total and total > 0:
+                status = "✅ 已覆盖"
+            elif any(n.status.value == "parked" for n in stage_nodes):
+                status = "⏸️ 已搁置"
+            else:
+                status = f"⬜ 未覆盖({covered}/{total})"
+            dim_coverage_lines.append(f"  {status} {stage.label}: {stage.core_question}")
+        dim_coverage_text = f"""
 
-=== 议程图状态 ===
+=== 维度覆盖状态 ===
+{chr(10).join(dim_coverage_lines)}
+进度：{round_num}/{total_rounds} 轮
+
+⚠️ 你应该关注未覆盖的维度。如果当前维度已充分讨论（多轮深入交锋后无新观点），
+应通过 agenda_updates 推进到新维度，而不是继续在当前维度内生成递进子问题。"""
+
+        # 罗盘历史注入
+        compass_text = ""
+        if compass_history:
+            compass_lines = []
+            for ch in compass_history[-2:]:
+                r = ch.get("round", "?")
+                a = ch.get("alignment", 0.5)
+                c = ch.get("cross_talk", 0.5)
+                m = ch.get("momentum", 0.5)
+                compass_lines.append(f"  第{r}轮: alignment={a:.1f}, cross_talk={c:.1f}, momentum={m:.1f}")
+            compass_text = f"""
+
+=== 罗盘信号（来自主持人，最近 {len(compass_history[-2:])} 轮）===
+{chr(10).join(compass_lines)}
+
+轨迹校准规则：
+- alignment 连续 < 0.5 → current_question 必须拉回原始话题
+- momentum 连续 < 0.4 → current_question 必须制造碰撞（对立观点直接交锋或引入思想实验）
+- cross_talk 连续 < 0.4 → thinking_hints 要求参与者引用他人观点再展开
+- alignment >= 0.5 且 momentum >= 0.5 → 讨论在正轨上且有推进力，继续当前维度"""
+
+        action = f"""=== 议程图状态 ===
 {current_status}
 {''.join(node_list)}
+{dim_coverage_text}
 
 === 当前问题（由代码状态机决定）===
 {current_question}
 {prev_dim_text}
+{elevation_text}
 
 === 记录员本轮分析 ===
 {round_analysis_text}
 {coverage_text}
+{notice_dedup_text}
+{compass_text}
 
 === 当前状态 ===
 轮次：{round_num} / {total_rounds}（剩余 {rounds_left} 轮）
+原始话题：{context.topic}
 
 === 节奏提示 ===
 {phase_hint}
+{f'''=== 叙事弧线 ===
+{arc_phase_hint}
+''' if arc_phase_hint else ''}你的职责：
 
-## 重要：你不需要决定
-- ❌ 是否切换问题（代码已决定）
-- ❌ 当前是哪个问题（代码已告诉你）
-- ❌ 讨论阶段（代码已决定）
+1. **current_question**：生成当前要讨论的具体问题。必须是可回答的、有争议空间的。严禁生成"你怎么看"——必须针对具体的分歧和代价进行对立式提问。
 
-你需要做：
+2. **discussion_intent**：确定讨论意图（explore/contend/deepen/establish/synthesize）。
 
-1. **生成当前问题**（current_question）：
-   - 必须是具体的、可回答的、有争议空间的
-   - 不要问"你怎么看"——要问"凭什么"、"代价是什么"
-   - 如果上一轮问题被忽略或敷衍，换一种更尖锐的提问方式
+3. **thinking_hints**：仅在检测到具体问题时填写（中立的系统观察，不是内心独白）。大多数时候留 null。
 
-2. **确定讨论意图**（discussion_intent）：
-   - explore：问题还没有明确方向，需要多方发散
-   - contend：需要正反两方的碰撞
-   - deepen：已有初步共识，需要追问深层原因
-   - establish：需要参与者建立明确的立场和论证
-   - synthesize：需要整合多方观点
+4. **agenda_updates**：当你判断当前维度已充分讨论（多轮交锋后无新观点、参与者开始重复），应通过 agenda_updates 推进到未覆盖的维度。可以添加新节点（add）、搁置已完成的节点（park）、或激活已搁置的节点（unpark）。不要在同一个维度内无限生成递进子问题。
 
-3. **条件性思考提示**（thinking_hints）：
-   - 仅在检测到问题时填写，留空表示不需要提示
-   - 例如："你可能注意到自己最近三次发言都在用同一种论证方式"
-   - 例如："讨论可能飘得太高了，也许一个具体的例子会更有说服力"
-   - 不要填写通用的指导——只填写针对当前讨论状态的具体提示
+5. **moderator_notice**：场控通知（留空则不发）。grounding_needed 留 False，由系统自动判断。
 
-4. **议程图更新**（agenda_updates）：
-   - add：如果讨论中涌现出新的值得深入的问题，添加新节点
-   - park：如果某个问题不再值得讨论，搁置它（不允许搁置当前活跃节点）
-   - merge：如果两个问题本质上是同一个，合并它们
-   - 不要每次都想更新——大多数时候不需要
+6. **anchor_coverage**：评估上一轮问题的回应质量。
 
-5. **其他**：
-   - moderator_notice：场控通知（留空则不发）
-   - grounding_needed：讨论是否需要具体化
-   - preferred_agents：1-2 个最适合的参与者
-   - anchor_coverage：评估上一轮问题的回应质量
+7. **topic_relevance**：评估最近讨论与原始话题的关联度（0.0-1.0）。0=完全无关，0.5=讨论衍生问题，1=直接讨论原始话题。"""
 
-你不做：
-- 评判哪个观点对错
-- 为参与者生成思考模板（他们自己决定怎么想）"""
-
-        messages = build_speak_prompt(
+        messages = build_strategist_prompt(
             agent_name=self.name,
             soul_text=self.soul.get_full_prompt(),
             topic=context.topic,
@@ -755,7 +913,7 @@ CoT 模板格式（你生成的 cot_template 必须遵循这个结构）：
                     f"[Strategist] V2 战略决策: "
                     f"question={result.current_question[:50]}..., "
                     f"intent={result.discussion_intent}, "
-                    f"hints={len(result.thinking_hints)}, "
+                    f"hints={len(result.thinking_hints) if result.thinking_hints else 0}, "
                     f"updates={len(result.agenda_updates)}"
                 )
             return result

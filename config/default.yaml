@@ -23,7 +23,6 @@ discussion:
   max_speech_chars: 1000                     # 每轮发言最大字数
   min_speech_chars: 50                       # 每轮发言最少字数（避免敷衍）
   default_participant_count: 3               # 默认参与者数量 (3-5)
-  topic_exhaustion_check_interval: 5         # 每隔几轮主持人检查议题是否充分讨论
   max_rounds_per_dimension: 8                # 每维度最大讨论轮次（硬截断，DimensionState 使用）
 
 # --- 轮次监控配置（Round Monitor）---
@@ -54,6 +53,19 @@ monitor:
   anchor_medium_trigger: 10                       # 轮未回锚 → 中等提醒
   anchor_hard_trigger: 15                         # 轮未回锚 → 强制罗盘检查
 
+# --- 规则引擎配置（Intent Engine）---
+# 替代 LLM intent 调用，纯代码计算发言优先级
+intent_engine:
+  silence_weight: 35                             # 沉默加权上限（沉默 3 轮即满分）
+  question_weight: 25                            # 被直接提问加分
+  mention_weight: 15                             # 被提及加分上限
+  strategist_weight: 20                          # 战略家推荐加分
+  consecutive_penalty: 10                        # 连续发言惩罚（每轮）
+  frequency_penalty: 20                          # 发言频率偏差惩罚系数
+  position_named: 10                             # NAMED 对话位置加分（被点名后回应）
+  position_rejoin: 5                             # REJOIN 对话位置加分（沉默多轮后回归）
+  silence_saturate: 3                            # 沉默几轮后达到满分
+
 # --- 记忆系统配置 ---
 memory:
   # 对话流 (第 1 层)
@@ -75,6 +87,7 @@ memory:
       - "active_concepts"                    # 活跃概念清单（由记录员维护的隐喻/术语/概念追踪）
       - "search_materials"                   # 搜索素材（由记录员在搜索模式下维护）
       - "concept_load"                       # 概念负荷（各概念的引用频次和状态统计）
+      - "strategist_state"                   # 战略家状态（discussion_intent + moderator_notice）
       # v2 已移除的板块（保留数据兼容，不再初始化）：
       # "current_topic"  — 合并到 current_focus
       # "backlog"        — 合并到议程图
@@ -113,6 +126,13 @@ memory_injection:
   max_tokens: 400                           # 记忆注入的总 token 上限
   max_stances: 3                            # 最多注入的立场条目数
   max_challenges: 2                         # 最多注入的未回应挑战数
+
+# --- 叙事弧线配置 ---
+narrative_arc:
+  opening_ratio: 0.30                       # 破题阶段占比
+  contention_ratio: 0.75                    # 展开/交锋截止占比
+  deviation_warning_threshold: 2            # 连续偏离几轮后注入警告
+  min_rounds_for_arc: 3                     # 维度最大轮次低于此值时跳过弧线控制
 
 # --- 上下文窗口管理 ---
 context:
@@ -159,6 +179,7 @@ search:
   api_key: ""                                # Tavily API Key（留空则从环境变量 TAVILY_API_KEY 读取）
   max_results: 3                             # 每次搜索返回的最大结果数
   max_queries_per_intent: 2                  # 每个意图最多搜索几次
+  proxy: "http://127.0.0.1:10808"                # 代理地址，留空则读取环境变量 HTTPS_PROXY/HTTP_PROXY
 
 # --- 存储配置 ---
 storage:

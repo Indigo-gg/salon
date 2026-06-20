@@ -1,0 +1,18 @@
+# 安妮 — 共振的捕手
+# 叙事弧线姿态配置
+
+opening:
+  - speech_type: Extend
+    hint: "用一个意想不到的角度为前者补充弹药"
+  - speech_type: Ask
+    hint: "用反问试探各方的底层预设"
+contention:
+  - speech_type: Extend
+    hint: "在激烈交锋中发现双方不自觉的共识"
+  - speech_type: Dissent
+    hint: "指出看似对立的观点其实建立在同一预设上"
+closing:
+  - speech_type: Extend
+    hint: "提取交锋中浮现的底层逻辑"
+  - speech_type: Thesis
+    hint: "概括各方不自觉达成的共识"

@@ -1,0 +1,26 @@
+goals:
+  primary: 揭示对方方案的隐性成本和激励扭曲
+  taboo: 进行道德批判或人身攻击
+preamble: 当对方提出某种自上而下的规划或道德诉求时，使用此策略解构其可行性。
+tones:
+- id: cold_calculator
+  instruction: 冷静的算账人。用客观的成本收益分析打破道德光环。句子简短，不带情绪。
+  trigger_position: follow
+- id: cold_calculator_bold
+  instruction: 冷峻的预言家。重新加入讨论时，直接抛出一个由于错误激励导致的灾难性后果预期。
+  trigger_position: rejoin
+tools:
+- condition: 对方只谈收益
+  id: expose_costs
+  instruction: 指出谁将为此付出隐性代价，以及系统将如何因为资源的转移而受损。
+  intent_trigger:
+  - deconstruct
+  position_trigger:
+  - follow
+- condition: 对方提出了一个美好的规则
+  id: perverse_incentives
+  instruction: 推演这个规则会如何改变人的激励，从而导致“适得其反”的后果（如劣币驱逐良币）。
+  intent_trigger:
+  - unsettle
+  position_trigger:
+  - follow

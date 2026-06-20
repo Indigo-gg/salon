@@ -1,0 +1,16 @@
+goals:
+  primary: 承认对方方案的体制可行性
+  taboo: 因为情绪激动而同意
+preamble: 当方案具有极强的操作性和灰度包容性时，予以肯定。
+tones:
+- id: relieved_agreement
+  instruction: 感到如释重负，终于有人懂现实了。
+  trigger_position: follow
+tools:
+- condition: 方案考虑到落地
+  id: validate_feasibility
+  instruction: 赞赏对方兼顾了各方利益和体制惯性，是真正能做成事的方案。
+  intent_trigger:
+  - bridge
+  position_trigger:
+  - follow

@@ -27,6 +27,7 @@ class TokenCallRecord:
     total_tokens: int
     agent_id: str = ""      # 可选：哪个 agent 发起的
     context_type: str = ""  # 可选：intent / speak / moderator / scribe / summary
+    cached_tokens: int = 0  # 命中缓存的 prompt tokens
 
 
 class TokenUsageTracker:
@@ -55,6 +56,7 @@ class TokenUsageTracker:
         prompt_tokens: int,
         completion_tokens: int,
         total_tokens: int,
+        cached_tokens: int = 0,
     ) -> None:
         """记录一次 LLM 调用的 token 用量。"""
         agent_id = getattr(self._context, "agent_id", "")
@@ -69,6 +71,7 @@ class TokenUsageTracker:
             total_tokens=total_tokens,
             agent_id=agent_id,
             context_type=context_type,
+            cached_tokens=cached_tokens,
         )
         with self._lock:
             self._records.append(entry)
@@ -86,6 +89,7 @@ class TokenUsageTracker:
         total_prompt = sum(r.prompt_tokens for r in records)
         total_completion = sum(r.completion_tokens for r in records)
         total = sum(r.total_tokens for r in records)
+        total_cached = sum(r.cached_tokens for r in records)
 
         by_model: dict[str, dict] = {}
         by_agent: dict[str, dict] = {}
@@ -93,28 +97,32 @@ class TokenUsageTracker:
 
         for r in records:
             # by model
-            m = by_model.setdefault(r.model, {"prompt": 0, "completion": 0, "calls": 0})
+            m = by_model.setdefault(r.model, {"prompt": 0, "completion": 0, "calls": 0, "cached": 0})
             m["prompt"] += r.prompt_tokens
             m["completion"] += r.completion_tokens
             m["calls"] += 1
+            m["cached"] += r.cached_tokens
 
             # by agent
             if r.agent_id:
-                a = by_agent.setdefault(r.agent_id, {"prompt": 0, "completion": 0, "calls": 0})
+                a = by_agent.setdefault(r.agent_id, {"prompt": 0, "completion": 0, "calls": 0, "cached": 0})
                 a["prompt"] += r.prompt_tokens
                 a["completion"] += r.completion_tokens
                 a["calls"] += 1
+                a["cached"] += r.cached_tokens
 
             # by call type
-            t = by_call_type.setdefault(r.call_type, {"prompt": 0, "completion": 0, "calls": 0})
+            t = by_call_type.setdefault(r.call_type, {"prompt": 0, "completion": 0, "calls": 0, "cached": 0})
             t["prompt"] += r.prompt_tokens
             t["completion"] += r.completion_tokens
             t["calls"] += 1
+            t["cached"] += r.cached_tokens
 
         return {
             "total_prompt_tokens": total_prompt,
             "total_completion_tokens": total_completion,
             "total_tokens": total,
+            "total_cached_tokens": total_cached,
             "call_count": len(records),
             "by_model": by_model,
             "by_agent": by_agent,
@@ -138,6 +146,7 @@ class TokenUsageTracker:
                     "total_tokens": r.total_tokens,
                     "agent_id": r.agent_id,
                     "context_type": r.context_type,
+                    "cached_tokens": r.cached_tokens,
                 }
                 for r in self._records
             ],

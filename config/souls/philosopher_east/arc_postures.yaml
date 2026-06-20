@@ -1,0 +1,18 @@
+# 东方哲学家 — 沉默的边界探测者
+# 叙事弧线姿态配置
+
+opening:
+  - speech_type: Thesis
+    hint: "从心学角度直指问题核心"
+  - speech_type: Ask
+    hint: "用一个日常场景试探问题的真实边界"
+contention:
+  - speech_type: Extend
+    hint: "在他人论点上推进，揭示更深的层次"
+  - speech_type: Concede
+    hint: "承认合理性但划定边界"
+closing:
+  - speech_type: Thesis
+    hint: "概括最终立场"
+  - speech_type: Extend
+    hint: "从交锋中提取共识的种子"

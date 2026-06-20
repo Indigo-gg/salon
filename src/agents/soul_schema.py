@@ -68,6 +68,23 @@ class Goals(BaseModel):
     )
 
 
+class Posture(BaseModel):
+    """姿态——发言的切入棱镜，独立于策略的选择维度。"""
+
+    id: str = Field(
+        description="姿态唯一标识，如 'concept_surgery'。文件名（不含 .yaml）。"
+    )
+    name: str = Field(
+        description="姿态的中文名称，如 '概念手术'。"
+    )
+    summary: str = Field(
+        description="一句话概述这个姿态的切入角度。用于 Phase 1 的策略目录展示。"
+    )
+    instruction: str = Field(
+        description="具体做法，内嵌散文。注入 Phase 2 的 prompt 中。"
+    )
+
+
 class StrategyModule(BaseModel):
     """策略模块——一个 YAML 策略文件的完整结构。"""
 

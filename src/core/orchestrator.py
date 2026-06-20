@@ -150,9 +150,9 @@ class Orchestrator:
             aid = raw_id.strip()
             if not aid or aid in ("moderator", "scribe", "strategist"):
                 continue
-            soul_path = souls_dir / f"{aid}.md"
-            if not soul_path.exists():
-                logger.warning(f"Soul file not found for {aid}, skipping")
+            soul_path = souls_dir / aid
+            if not soul_path.is_dir():
+                logger.error(f"Soul directory not found: {soul_path}")
                 continue
             try:
                 agent = ParticipantAgent(aid, str(soul_path), self.config)
@@ -563,6 +563,11 @@ class Orchestrator:
                 session_dir = ctx.session_manager.get_session_dir()
                 ctx.memory.whiteboard.save_to_file(str(session_dir / "whiteboard.json"))
                 ctx.memory.whiteboard.save_to_markdown(str(session_dir / "whiteboard.md"))
+
+            # 持久化议程图
+            if ctx.session_ctrl and ctx.session_ctrl.agenda_graph:
+                ctx.session_ctrl.agenda_graph.save_to_file(str(session_dir / "agenda_graph.yaml"))
+                logger.info("[Orchestrator] 议程图已保存")
 
         except Exception as e:
             logger.error(f"Wrap-up error: {e}", exc_info=True)

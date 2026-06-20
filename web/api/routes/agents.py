@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+from src.agents.soul import parse_soul_title
+
 from fastapi import APIRouter, HTTPException
 
 from web.api.models import AgentCreate, AgentMeta, AgentUpdate
@@ -71,15 +73,16 @@ def _list_all_agents() -> list[AgentMeta]:
             pass
 
     # Auto-discover from soul files without metadata
+    # Check both flat .md files and layered directories (core.md)
+    discovered = set()
+
+    # 1. Flat .md files (legacy)
     for f in SOULS_DIR.glob("*.md"):
         agent_id = f.stem
-        if agent_id not in seen_ids:
+        if agent_id not in seen_ids and agent_id not in discovered:
             text = f.read_text(encoding="utf-8")
-            title_match = re.search(r"^#\s+(.+?)(?:\s*[—–-]\s*(.+))?$", text, re.MULTILINE)
-            raw_role = title_match.group(1).strip() if title_match else "participant"
-            name = title_match.group(2).strip() if title_match and title_match.group(2) else raw_role
-            # 标准化 role 为英文，确保前端一致性
-            role = _normalize_role(raw_role)
+            role, name = parse_soul_title(text)
+            role = _normalize_role(role)
             if role not in ("moderator", "scribe"):
                 meta = AgentMeta(
                     id=agent_id, name=name, role=role,
@@ -87,6 +90,26 @@ def _list_all_agents() -> list[AgentMeta]:
                 )
                 _save_agent_meta(meta)
                 agents.append(meta)
+                discovered.add(agent_id)
+
+    # 2. Layered directories (core.md + strategies/ + modifiers/)
+    if SOULS_DIR.exists():
+        for d in SOULS_DIR.iterdir():
+            if not d.is_dir():
+                continue
+            agent_id = d.name
+            core_path = d / "core.md"
+            if agent_id not in seen_ids and agent_id not in discovered and core_path.exists():
+                text = core_path.read_text(encoding="utf-8")
+                role, name = parse_soul_title(text)
+                role = _normalize_role(role)
+                if role not in ("moderator", "scribe"):
+                    meta = AgentMeta(
+                        id=agent_id, name=name, role=role,
+                        soul_path=str(d),
+                    )
+                    _save_agent_meta(meta)
+                    agents.append(meta)
 
     # Filter out any moderator or scribe that might have been loaded from JSON
     return [a for a in agents if a.role not in ("moderator", "scribe")]
@@ -108,10 +131,15 @@ def get_agent(agent_id: str):
 
 @router.get("/{agent_id}/soul")
 def get_agent_soul(agent_id: str):
+    # 优先查找分层目录格式
+    soul_dir = SOULS_DIR / agent_id
+    if soul_dir.is_dir() and (soul_dir / "core.md").exists():
+        return {"content": (soul_dir / "core.md").read_text(encoding="utf-8")}
+    # 兼容旧的扁平文件格式
     soul_path = SOULS_DIR / f"{agent_id}.md"
-    if not soul_path.exists():
-        raise HTTPException(404, "Soul file not found")
-    return {"content": soul_path.read_text(encoding="utf-8")}
+    if soul_path.exists():
+        return {"content": soul_path.read_text(encoding="utf-8")}
+    raise HTTPException(404, "Soul not found")
 
 
 @router.post("", response_model=AgentMeta)

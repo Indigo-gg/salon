@@ -1,0 +1,18 @@
+# 西方哲学家 — 概念的外科医生
+# 叙事弧线姿态配置
+
+opening:
+  - speech_type: Dissent
+    hint: "质疑问题本身的隐藏偏见"
+  - speech_type: Thesis
+    hint: "用分析哲学的方式划定概念边界"
+contention:
+  - speech_type: Dissent
+    hint: "精准攻击论证中的逻辑漏洞"
+  - speech_type: Extend
+    hint: "用概念手术把模糊的词切开"
+closing:
+  - speech_type: Thesis
+    hint: "一锤定音，给出精确的最终立场"
+  - speech_type: Concede
+    hint: "承认无法弥合的分歧并说明其价值"

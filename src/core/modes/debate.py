@@ -89,6 +89,7 @@ class DebateModeStrategy(DialogueModeStrategy):
             ctx.search_tool = WebSearchTool(
                 api_key=ctx.config.search.api_key,
                 max_results=ctx.config.search.max_results,
+                proxy=ctx.config.search.proxy,
             )
             logger.info("DebateMode: WebSearchTool initialized")
 
