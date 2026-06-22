@@ -249,6 +249,89 @@ class ArgumentStack:
     # 论证库存（v2 新增）——追踪论证是否被挑战
     argument_inventory: ArgumentInventory = field(default_factory=ArgumentInventory)
 
+    def save_to_file(self, path: str) -> None:
+        """将论证栈保存为 JSON 文件。"""
+        import json
+        from pathlib import Path as _Path
+        data = {
+            "agent_id": self.agent_id,
+            "core_thesis": self.core_thesis,
+            "current_focus": self.current_focus,
+            "established": self.established,
+            "unresolved_challenges": self.unresolved_challenges,
+            "understood_claims": self.understood_claims,
+            "next_direction": self.next_direction,
+            "position_map": {
+                qid: {
+                    "question_id": e.question_id,
+                    "stance": e.stance,
+                    "confidence": e.confidence,
+                    "evolved_from": e.evolved_from,
+                    "round_expressed": e.round_expressed,
+                }
+                for qid, e in self.position_map.stances.items()
+            },
+            "argument_inventory": [
+                {
+                    "question_id": e.question_id,
+                    "argument": e.argument,
+                    "argument_type": e.argument_type,
+                    "round_expressed": e.round_expressed,
+                    "was_challenged": e.was_challenged,
+                    "challenger": e.challenger,
+                    "challenge_round": e.challenge_round,
+                    "challenge_resolved": e.challenge_resolved,
+                }
+                for e in self.argument_inventory.arguments
+            ],
+        }
+        p = _Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load_from_file(cls, path: str) -> ArgumentStack | None:
+        """从 JSON 文件加载论证栈。返回 None 如果文件不存在或解析失败。"""
+        import json
+        from pathlib import Path as _Path
+        p = _Path(path)
+        if not p.exists():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            stack = cls(agent_id=data["agent_id"])
+            stack.core_thesis = data.get("core_thesis", "")
+            stack.current_focus = data.get("current_focus", "")
+            stack.established = data.get("established", [])
+            stack.unresolved_challenges = data.get("unresolved_challenges", [])
+            stack.understood_claims = data.get("understood_claims", [])
+            stack.next_direction = data.get("next_direction", "")
+            # 恢复立场图谱
+            for qid, entry in data.get("position_map", {}).items():
+                stack.position_map.stances[qid] = StanceEntry(
+                    question_id=entry["question_id"],
+                    stance=entry["stance"],
+                    confidence=entry.get("confidence", "tentative"),
+                    evolved_from=entry.get("evolved_from"),
+                    round_expressed=entry.get("round_expressed", 0),
+                )
+            # 恢复论证库存
+            for entry in data.get("argument_inventory", []):
+                stack.argument_inventory.arguments.append(ArgumentEntry(
+                    question_id=entry["question_id"],
+                    argument=entry["argument"],
+                    argument_type=entry["argument_type"],
+                    round_expressed=entry["round_expressed"],
+                    was_challenged=entry.get("was_challenged", False),
+                    challenger=entry.get("challenger"),
+                    challenge_round=entry.get("challenge_round"),
+                    challenge_resolved=entry.get("challenge_resolved", False),
+                ))
+            return stack
+        except Exception as e:
+            logger.warning(f"[ArgumentStack] Failed to load from {path}: {e}")
+            return None
+
     def update_from_round(
         self,
         speaker_focus: str = "",

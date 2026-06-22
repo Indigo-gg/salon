@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 from src.agents.base import BaseAgent, DiscussionContext
 from src.config import SalonConfig
+from src.core.claim_graph import ClaimGraph
 
 if TYPE_CHECKING:
     from src.core.agenda_graph import AgendaGraph
@@ -44,6 +45,9 @@ class ContextManager:
         round_number: int,
         context_type: str = "speak",
         agenda_graph: AgendaGraph | None = None,
+        claim_graph: ClaimGraph | None = None,
+        focus_question: str = "",
+        pressure_text: str = "",
     ) -> DiscussionContext:
         """为指定 Agent 构建上下文。
 
@@ -141,11 +145,35 @@ class ContextManager:
                 agent_memory_text="",
             )
 
-        # --- speak 模式（默认）：白板焦点 + 最近 2 轮 + 摘要 + 笔记本 ---
+        # --- speak 模式（默认）：图谱拓扑 + 最近 2 轮 + 压力注入 ---
         recent = memory.stream.get_recent_round_messages(max_rounds=2)
         recent_text = "\n".join(m.to_prompt_line() for m in recent)
-        summarized_history = memory.stream.get_summarized_history()
 
+        # 图谱驱动模式：用拓扑摘要替代白板+论证轨迹+摘要历史
+        if claim_graph is not None:
+            topology = claim_graph.get_topology_for_agent(agent.agent_id)
+            sections = {
+                "topology": topology,
+                "recent_messages": recent_text,
+            }
+            sections = self._truncate_to_budget(sections, max_tokens=max_tokens)
+            return DiscussionContext(
+                topic=topic_text,
+                recent_messages=recent,
+                recent_messages_text=sections["recent_messages"],
+                summarized_history="",
+                whiteboard_text="",
+                whiteboard_brief="",
+                archive_text="",
+                round_number=round_number,
+                agent_memory_text="",
+                topology=sections["topology"],
+                focus_question=focus_question,
+                pressure_text=pressure_text,
+            )
+
+        # 兼容模式：无图谱时使用旧的白板+论证轨迹+摘要
+        summarized_history = memory.stream.get_summarized_history()
         sections = {
             "recent_messages": recent_text,
             "summarized_history": summarized_history,
@@ -153,18 +181,15 @@ class ContextManager:
         }
         sections = self._truncate_to_budget(sections, max_tokens=max_tokens)
 
-        # 获取该 agent 的论证栈（含动态计算的 used_arguments）
         used_arguments = self._compute_used_arguments(agent.agent_id, memory)
         agent_stack = memory.get_or_create_memory(agent.agent_id)
         agent_memory_text = agent_stack.to_prompt_text(
             used_arguments=used_arguments
         )
 
-        # v2: 构建记忆注入（立场图谱 + 未回应挑战 + 节点级上下文）
         current_node_id = agenda_graph.current_node_id if agenda_graph else None
         memory_injection = self._build_memory_injection(agent_stack, memory, current_node_id, agenda_graph)
 
-        # 将记忆注入附加到 agent_memory_text
         if memory_injection:
             if agent_memory_text:
                 agent_memory_text += "\n\n" + memory_injection

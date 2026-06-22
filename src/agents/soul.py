@@ -66,6 +66,9 @@ class Soul:
     is_layered: bool = False                     # 是否使用分层格式
     strategy_aliases: dict[str, str] = field(default_factory=dict)  # 策略别名映射
     arc_postures: dict[str, list[dict]] = field(default_factory=dict)  # 叙事弧线姿态 {"opening": [{"speech_type": "Dissent", "hint": "..."}], ...}
+    # GMARA: 角色类型（用于查找 role_constraints 配置）
+    # 可选值: builder / skeptic / observer / moderator / 留空（无约束）
+    role_type: str = ""
 
     def get_full_prompt(self) -> str:
         """Return the combined prompt: persona + role constraints."""

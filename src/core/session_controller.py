@@ -18,11 +18,6 @@ import logging
 from typing import TYPE_CHECKING
 
 from src.core.dimension_state import DimensionState
-from src.core.narrative_arc import (
-    ArcDeviationTracker,
-    build_phase_hint,
-    compute_arc_thresholds,
-)
 from src.core.phase_state import PhaseState
 from src.core.quality_gate import QualityGate
 
@@ -108,22 +103,17 @@ class SessionController:
         self._consecutive_abstraction_descending: int = 0
         self._force_dimension_switch: bool = False  # topic_relevance=="off_topic" 时置 True
 
-        # 叙事弧线状态
+        # 叙事弧线状态（简化：固定为 contention，不再做弧线计算）
         self._last_seen_stage_id: str | None = None
-        arc_cfg = config.narrative_arc
-        self.arc_tracker = ArcDeviationTracker(
-            warning_threshold=arc_cfg.deviation_warning_threshold,
-        )
-        self.arc_phase: str = "opening"  # 当前弧线阶段
-        self.arc_phase_hint: str = ""    # 给战略家的时间信号文本
-        self.arc_opening_threshold: int = 0
-        self.arc_contention_threshold: int = 0
+        self.arc_phase: str = "contention"
+        self.arc_phase_hint: str = ""
 
     def advance_round(
         self,
         round_num: int,
         anchor_quality: str = "unknown",
         interaction_density: float = 1.0,
+        claim_graph=None,  # ClaimGraph，可选
     ) -> RoundDirective:
         """
         每轮开始时调用，返回本轮的完整指令集。
@@ -161,8 +151,7 @@ class SessionController:
                     # 同一个 Stage，dim_round_count 已由 dimension.advance_round() 正常累加
                     pass
 
-        # 1b. 叙事弧线：计算阈值和阶段
-        arc_cfg = self.config.narrative_arc
+        # 1b. 叙事弧线（简化：固定为 contention）
         # 实际最大轮次：取维度上限和节点上限的较小值
         if self.agenda_graph:
             current_node = self.agenda_graph.get_current_node()
@@ -179,27 +168,9 @@ class SessionController:
         else:
             effective_max = self.dimension.max_rounds_per_dim
 
-        if effective_max >= arc_cfg.min_rounds_for_arc:
-            self.arc_opening_threshold, self.arc_contention_threshold = (
-                compute_arc_thresholds(effective_max)
-            )
-            # 确定当前弧线阶段
-            drc = self.dimension.dim_round_count
-            if drc < self.arc_opening_threshold:
-                self.arc_phase = "opening"
-            elif drc < self.arc_contention_threshold:
-                self.arc_phase = "contention"
-            else:
-                self.arc_phase = "closing"
-            self.arc_phase_hint = build_phase_hint(
-                drc, self.arc_opening_threshold, self.arc_contention_threshold,
-            )
-        else:
-            # 维度轮次太短，跳过弧线控制
-            self.arc_phase = "contention"  # 默认交锋，不做特殊引导
-            self.arc_phase_hint = ""
-            self.arc_opening_threshold = 0
-            self.arc_contention_threshold = 0
+        # 弧线阶段简化：固定为 contention（不再做弧线计算）
+        self.arc_phase = "contention"
+        self.arc_phase_hint = ""
 
         # 2. 维度/节点切换检查
         novelty = self.scheduling.get_latest_novelty()
@@ -237,6 +208,14 @@ class SessionController:
             switch = True
             reason = "记录员检测到严重偏题，强制切换维度"
             self.dimension.switch_to_next(round_num)
+
+        # 2a+. 认知终止开关：ClaimGraph 状态驱动的维度切换
+        if not switch and claim_graph is not None:
+            kill_switch_reason = self._check_claim_graph_kill_switch(claim_graph, round_num)
+            if kill_switch_reason:
+                switch = True
+                reason = kill_switch_reason
+                self.dimension.switch_to_next(round_num)
 
         # 2b. 拔高信号检查（不切换维度，但要求战略家生成拔高问题）
         elevate, elevate_reason = self.dimension.check_elevation_needed()
@@ -460,6 +439,54 @@ class SessionController:
             self._force_dimension_switch = False  # 一次性信号，消费后重置
             return True
         return False
+
+    def _check_claim_graph_kill_switch(self, claim_graph, round_num: int) -> str:
+        """认知终止开关：基于 ClaimGraph 状态判断是否应强制切换维度。
+
+        返回切换原因（空字符串表示不需要切换）。
+
+        触发条件（满足任一）：
+        1. 当前问题下所有 Claim 都已被挑战且无人回应（死胡同）
+        2. 当前问题下连续多轮无新增 Claim（枯竭）
+        3. 当前问题的覆盖度已超过 0.8 且有至少 2 个不同作者
+        """
+        # 获取当前焦点问题
+        current_qid = ""
+        if self.agenda_graph:
+            node = self.agenda_graph.get_current_node()
+            if node:
+                current_qid = node.id
+        elif self._last_directive:
+            current_qid = self._last_directive.dimension_id
+
+        if not current_qid:
+            return ""
+
+        # 条件 1：死胡同——所有 Claim 都被挑战且原作者未回应
+        claims = claim_graph.get_claims_for_question(current_qid)
+        if claims and len(claims) >= 2:
+            all_challenged = all(
+                c.status.value in ("challenged", "abandoned", "conceded")
+                for c in claims
+                if c.type.value != "question"
+            )
+            if all_challenged:
+                return f"图谱终止：问题 {current_qid} 下所有 Claim 均被挑战或放弃（死胡同）"
+
+        # 条件 2：枯竭——最近 3 轮无新增 Claim
+        if claims:
+            max_round = max(c.round_introduced for c in claims)
+            if round_num - max_round >= 3 and len(claims) >= 2:
+                return f"图谱终止：问题 {current_qid} 已 {round_num - max_round} 轮无新增 Claim（枯竭）"
+
+        # 条件 3：充分覆盖
+        coverage = claim_graph.get_question_coverage(current_qid)
+        if coverage > 0.8:
+            authors = {c.author for c in claims if c.type.value != "question"}
+            if len(authors) >= 2:
+                return f"图谱终止：问题 {current_qid} 覆盖度 {coverage:.0%}，已有 {len(authors)} 位参与者讨论"
+
+        return ""
 
     @property
     def last_directive(self) -> RoundDirective | None:

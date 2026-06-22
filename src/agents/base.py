@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from src.agents.soul import Soul
 from src.config import SalonConfig
+from src.core.claim_types import NewClaimDetail
 from src.llm.prompts import (
     build_hand_signal_prompt,
     build_plan_prompt,
@@ -100,6 +101,12 @@ class RouteDecision(BaseModel):
         default="",
         description="为什么选这个路线组合。一句话。"
     )
+    # GMARA: 本轮要回应的 Claim ID（可选）
+    target_claim_id: str | None = Field(
+        default=None,
+        description="如果你决定回应某个具体的 Claim，在此填写其 ID（如 'claim_003'）。"
+        "如果你要提出全新主张或本轮不发言，留 null。"
+    )
 
 
 class SpeechOutput(BaseModel):
@@ -135,6 +142,29 @@ class SpeechOutput(BaseModel):
     target_claim: str | None = Field(
         default=None,
         description="帮自己想清楚：我到底在反驳什么？一句话概括。格式：'发言者名: 论点概括'。"
+    )
+
+    # --- GMARA 架构：结构化 Claim 操作（可选字段，阶段一新增） ---
+    operation: str | None = Field(
+        default=None,
+        description="你对论点图谱的操作类型：thesis=提出新主张 / rebuttal=反驳 / "
+        "extension=延伸 / concession=让步 / ignore=显式忽略（需说明理由）",
+        json_schema_extra={"enum": ["thesis", "rebuttal", "extension", "concession", "ignore"]},
+    )
+    responds_to: str | None = Field(
+        default=None,
+        description="你正在回应的 Claim ID（如 'claim_003'）。如果是提出全新主张，留 null。"
+    )
+    new_claims: list[NewClaimDetail] = Field(
+        default_factory=list,
+        description="你在本次发言中提出的新主张列表。每项包含：content（核心主张）、"
+        "epistemic_layer（认识论层级）、evidence（证据列表）、depends_on（依赖的 Claim ID）。"
+    )
+    ignore_reason: str | None = Field(
+        default=None,
+        description="当 operation='ignore' 时必须填写：irrelevant=无关 / trivial=琐碎 / "
+        "already_addressed=已回应过 / malformed=逻辑不通",
+        json_schema_extra={"enum": ["irrelevant", "trivial", "already_addressed", "malformed"]},
     )
 
     @model_validator(mode="after")
@@ -258,6 +288,10 @@ class DiscussionContext:
         archive_text: str,
         round_number: int,
         agent_memory_text: str = "",
+        # 图谱驱动的新增字段
+        topology: str = "",
+        focus_question: str = "",
+        pressure_text: str = "",
     ):
         self.topic = topic
         self.recent_messages = recent_messages
@@ -268,6 +302,10 @@ class DiscussionContext:
         self.archive_text = archive_text
         self.round_number = round_number
         self.agent_memory_text = agent_memory_text
+        # 图谱驱动
+        self.topology = topology
+        self.focus_question = focus_question
+        self.pressure_text = pressure_text
 
 
 class BaseAgent:
@@ -317,6 +355,7 @@ class BaseAgent:
         discussion_intent: str = "",
         dialogue_position: str = "",
         current_question: str = "",
+        claim_graph_summary: str = "",
     ) -> RouteDecision:
         """阶段1（路线决策）：综合判断发言路线。
 
@@ -338,6 +377,11 @@ class BaseAgent:
             strategy_catalog=self.soul.get_strategy_catalog(),
             posture_library=self.soul.get_postures_summary(),
             language=self.config.discussion.language,
+            claim_graph_summary=claim_graph_summary,
+            # 图谱驱动
+            topology=context.topology,
+            focus_question=context.focus_question,
+            pressure_text=context.pressure_text,
         )
 
         try:
@@ -374,6 +418,7 @@ class BaseAgent:
         rhetorical_intent = _extract("rhetorical_intent", "bridge")
         posture = _extract("posture", "")
         needs_search = _extract("needs_search", "false").lower() in ("true", "yes", "1")
+        target_claim_id = _extract("target_claim_id", "")
         reasoning = _extract("reasoning", "")
 
         # 场景评估：从 reasoning 中推断，或使用默认值
@@ -401,6 +446,7 @@ class BaseAgent:
             ),
             rhetorical_intent=rhetorical_intent,
             needs_search=needs_search,
+            target_claim_id=target_claim_id or None,
             reasoning=reasoning,
         )
 
@@ -416,6 +462,61 @@ class BaseAgent:
         normalized = raw.strip().lower().replace('"', '').replace("'", "")
         return mapping.get(normalized, "Extend")
 
+    # --- GMARA: Phase1→Phase2 一致性校验 ---
+
+    # RouteDecision.speech_type → 允许的 SpeechOutput.operation 映射
+    _PHASE_CONSISTENCY_MAP: dict[str, list[str]] = {
+        "Thesis": ["thesis"],
+        "Dissent": ["rebuttal"],
+        "Extend": ["extension", "thesis"],
+        "New_Angle": ["thesis", "extension"],
+        "Concede": ["concession"],
+        "Ask": ["thesis"],
+        "Pass": [],  # Pass 不应产生 operation
+    }
+
+    def _enforce_phase_consistency(self, decision: RouteDecision, output: SpeechOutput) -> SpeechOutput:
+        """校验 Phase2 的 operation 是否与 Phase1 的 speech_type 一致。
+
+        不一致时用 Phase1 的结果覆盖 Phase2 的 operation（静默修正，不阻断）。
+        同时检查角色约束（如果启用）。
+        """
+        if not output.operation:
+            return output
+
+        # 1. Phase1→Phase2 一致性校验
+        allowed = BaseAgent._PHASE_CONSISTENCY_MAP.get(decision.speech_type, [])
+        if allowed and output.operation not in allowed:
+            logger.info(
+                "Phase1→Phase2 一致性修正: speech_type=%s 允许 %s, 但 operation=%s → 修正为 %s",
+                decision.speech_type, allowed, output.operation, allowed[0],
+            )
+            object.__setattr__(output, "operation", allowed[0])
+
+        # 2. 角色约束校验（如果启用）
+        role_type = getattr(self.soul, 'role_type', '')
+        if role_type and hasattr(self.config, 'role_constraints') and self.config.role_constraints.enabled:
+            presets = self.config.role_constraints.presets
+            if role_type in presets:
+                constraint = presets[role_type]
+                forbidden = constraint.get("forbidden_operations", [])
+                if output.operation in forbidden:
+                    # 找一个允许的操作替代
+                    allowed_ops = constraint.get("allowed_operations", [])
+                    if allowed_ops:
+                        replacement = allowed_ops[0]
+                        logger.info(
+                            "角色约束修正: role_type=%s 禁止 %s → 替换为 %s",
+                            role_type, output.operation, replacement,
+                        )
+                        object.__setattr__(output, "operation", replacement)
+
+        # 3. 如果 Phase1 指定了 target_claim_id 但 Phase2 没有，自动传递
+        if decision.target_claim_id and not output.responds_to:
+            object.__setattr__(output, "responds_to", decision.target_claim_id)
+
+        return output
+
     def speak(
         self,
         context: DiscussionContext,
@@ -427,6 +528,7 @@ class BaseAgent:
         dialogue_position: str = "",
         current_question: str = "",
         phase_speech_type_guidance: str = "",
+        claim_graph_summary: str = "",
     ) -> SpeechOutput:
         """发言（两阶段）：阶段1 路线决策 → 阶段2 路线执行。
 
@@ -438,7 +540,7 @@ class BaseAgent:
         """
 
         # --- 阶段1：路线决策（完整上下文 + 结构化输出） ---
-        decision = self._plan_speech(context, llm, round_info, discussion_intent, dialogue_position, current_question)
+        decision = self._plan_speech(context, llm, round_info, discussion_intent, dialogue_position, current_question, claim_graph_summary)
         speech_type = decision.speech_type
 
         # --- 阶段2：路线执行（代码组装 prompt + LLM 生成） ---
@@ -495,6 +597,10 @@ class BaseAgent:
             route_text=route_text,
             posture_instruction=self.soul.get_posture_instruction(decision.posture) if decision.posture else "",
             phase_speech_type_guidance=phase_speech_type_guidance,
+            # 图谱驱动
+            topology=context.topology,
+            focus_question=context.focus_question,
+            pressure_text=context.pressure_text,
         )
 
         # 无工具：单步调用
@@ -502,6 +608,8 @@ class BaseAgent:
             try:
                 result = llm.chat_structured(messages, SpeechOutput)
                 self._last_thinking = llm.last_structured_thinking
+                # GMARA: Phase1→Phase2 一致性校验
+                result = self._enforce_phase_consistency(decision, result)
                 return result
             except Exception as e:
                 logger.error(f"Failed to generate speech for {self.name}: {e}")
@@ -512,7 +620,10 @@ class BaseAgent:
                 )
 
         # 有工具：工作循环
-        return self._speak_with_tools(messages, llm, tools, emit_event)
+        result = self._speak_with_tools(messages, llm, tools, emit_event)
+        # GMARA: Phase1→Phase2 一致性校验
+        result = self._enforce_phase_consistency(decision, result)
+        return result
 
     def _speak_with_tools(self, messages: list[dict], llm: LLMClient, tools: ToolRegistry, emit_event: callable | None = None) -> SpeechOutput:
         """带工具调用的发言工作循环。
@@ -607,6 +718,7 @@ class BaseAgent:
         discussion_intent: str = "",
         dialogue_position: str = "",
         current_question: str = "",
+        claim_graph_summary: str = "",
     ) -> Generator[str, None, None]:
         """流式发言（两阶段）：阶段1 路线决策 → 阶段2 流式生成。
 
@@ -615,7 +727,7 @@ class BaseAgent:
         """
 
         # 阶段1：路线决策
-        decision = self._plan_speech(context, llm, round_info, discussion_intent, dialogue_position, current_question)
+        decision = self._plan_speech(context, llm, round_info, discussion_intent, dialogue_position, current_question, claim_graph_summary)
         speech_type = decision.speech_type
 
         # 构建路线摘要

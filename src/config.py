@@ -219,6 +219,23 @@ class NarrativeArcConfig:
 
 
 @dataclass
+class RoleConstraintsConfig:
+    """GMARA: 角色行为约束配置。"""
+    enabled: bool = False
+    presets: dict = field(default_factory=dict)  # role_type → {allowed_operations, forbidden_operations}
+
+
+@dataclass
+class ClaimGraphConfig:
+    """GMARA: Claim Graph 配置。"""
+    enabled: bool = True
+    consensus_survival_rounds: int = 4
+    abandon_threshold: int = 3
+    ignore_prune_threshold: int = 3
+    unresponded_threshold: int = 2
+
+
+@dataclass
 class SalonConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     discussion: DiscussionConfig = field(default_factory=DiscussionConfig)
@@ -234,6 +251,8 @@ class SalonConfig:
     soul: SoulConfig = field(default_factory=SoulConfig)
     memory_injection: MemoryInjectionConfig = field(default_factory=MemoryInjectionConfig)
     narrative_arc: NarrativeArcConfig = field(default_factory=NarrativeArcConfig)
+    role_constraints: RoleConstraintsConfig = field(default_factory=RoleConstraintsConfig)
+    claim_graph: ClaimGraphConfig = field(default_factory=ClaimGraphConfig)
     config_dir: str = "config"
 
 
@@ -371,12 +390,26 @@ def _build_config_from_dict(data: dict[str, Any]) -> SalonConfig:
     na_raw = data.get("narrative_arc", {})
     narrative_arc = NarrativeArcConfig(**{k: na_raw.get(k, v) for k, v in _na_defaults.__dict__.items()})
 
+    # GMARA: 角色约束配置
+    rc_raw = data.get("role_constraints", {})
+    role_constraints = RoleConstraintsConfig(
+        enabled=rc_raw.get("enabled", False),
+        presets=rc_raw.get("presets", {}),
+    )
+
+    # GMARA: Claim Graph 配置
+    cg_raw = data.get("claim_graph", {})
+    _cg_defaults = ClaimGraphConfig()
+    claim_graph = ClaimGraphConfig(**{k: cg_raw.get(k, v) for k, v in _cg_defaults.__dict__.items()})
+
     return SalonConfig(
         llm=llm, discussion=discussion,
         memory=memory, context=context, human=human, output=output,
         storage=storage, logging=logging_cfg, monitor=monitor, search=search,
         agenda=agenda, soul=soul, memory_injection=memory_injection,
         narrative_arc=narrative_arc,
+        role_constraints=role_constraints,
+        claim_graph=claim_graph,
     )
 
 

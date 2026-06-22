@@ -25,6 +25,50 @@ discussion:
   default_participant_count: 3               # 默认参与者数量 (3-5)
   max_rounds_per_dimension: 8                # 每维度最大讨论轮次（硬截断，DimensionState 使用）
 
+# --- GMARA: 角色行为约束 ---
+# 控制每个角色可以执行的 Claim 操作类型
+# 与 Soul 系统共存：Soul 控制语言风格和认知偏好，role_constraints 控制合法操作
+role_constraints:
+  enabled: false                             # 是否启用角色约束（默认关闭，渐进式启用）
+  # 预设角色类型（在 agent 的 soul 文件中通过 role_type 字段引用）
+  presets:
+    builder:                                 # 建设者：引入新论点、扩展讨论空间
+      allowed_operations: [thesis, extension, concession]
+      forbidden_operations: [ignore]
+    skeptic:                                 # 怀疑者：专注攻击现有 Claim 的逻辑漏洞
+      allowed_operations: [rebuttal, ignore]
+      forbidden_operations: [thesis]
+    observer:                                # 观察者：不参与交锋，只产出结构化摘要
+      allowed_operations: []
+      forbidden_operations: [rebuttal, thesis]
+    moderator:                               # 主持人：全部操作
+      allowed_operations: [thesis, rebuttal, extension, concession, ignore]
+      forbidden_operations: []
+
+# --- GMARA: 异构模型配置（可选） ---
+# 为不同角色配置独立的 provider/model/temperature
+# 不配置的角色使用上方 llm 段的默认值
+models:
+  enabled: false                             # 是否启用异构模型配置
+  # 示例配置：
+  # agents:
+  #   hayek:
+  #     provider: openai
+  #     model: gpt-4o
+  #     temperature: 0.7
+  #   marx:
+  #     provider: anthropic
+  #     model: claude-sonnet-4-6
+  #     temperature: 0.7
+
+# --- GMARA: Claim Graph 配置 ---
+claim_graph:
+  enabled: true                              # 是否启用 Claim Graph（旁观者模式）
+  consensus_survival_rounds: 4               # Claim 存活多少轮后晋升为共识
+  abandon_threshold: 3                       # 超过多少轮未回应挑战标记为 abandoned
+  ignore_prune_threshold: 3                  # 被忽略多少次后从活跃图谱剪枝
+  unresponded_threshold: 2                   # 超过多少轮未回应注入提醒
+
 # --- 轮次监控配置（Round Monitor）---
 # 轻量信号计算器，不引入额外 LLM 调用，仅在问题出现时向主持人注入条件性提示
 monitor:

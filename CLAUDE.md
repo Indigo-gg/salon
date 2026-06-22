@@ -11,6 +11,7 @@ This is currently a **pre-implementation design project** — it has documentati
 ## Tech Stack
 
 - Python 3.11+, pip + `requirements.txt`
+- 切换到llm3.12环境，这个环境是运行环境
 - LLM calls via OpenAI-compatible API (any provider)
 - `httpx` for async HTTP, `pydantic` for structured output schemas, `pyyaml` for config
 - File-system storage: JSON, JSONL, Markdown, YAML

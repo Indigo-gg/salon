@@ -269,3 +269,76 @@ class EpisodeTracker:
     def get_speech_episode(self, speech_id: str) -> tuple[str, list[str]] | None:
         """获取发言的归属问题集。"""
         return self.speech_mapping.get(speech_id)
+
+    def save_to_file(self, path: str) -> None:
+        """将 EpisodeTracker 保存为 JSON 文件。"""
+        import json
+        from pathlib import Path as _Path
+        data = {
+            "current_episode_id": self._current_episode_id,
+            "episodes": {
+                qid: {
+                    "question_id": ep.question_id,
+                    "question": ep.question,
+                    "intent": ep.intent,
+                    "speech_ids": ep.speech_ids,
+                    "start_round": ep.start_round,
+                    "end_round": ep.end_round,
+                    "outcome": {
+                        "positions_emerged": ep.outcome.positions_emerged,
+                        "unresolved_tension": ep.outcome.unresolved_tension,
+                        "coverage_quality": ep.outcome.coverage_quality,
+                    } if ep.outcome else None,
+                }
+                for qid, ep in self.episodes.items()
+            },
+            "speech_mapping": {
+                sid: {"primary": primary, "cross_refs": cross_refs}
+                for sid, (primary, cross_refs) in self.speech_mapping.items()
+            },
+        }
+        p = _Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load_from_file(cls, path: str) -> EpisodeTracker | None:
+        """从 JSON 文件加载 EpisodeTracker。返回 None 如果文件不存在或解析失败。"""
+        import json
+        from pathlib import Path as _Path
+        p = _Path(path)
+        if not p.exists():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            tracker = cls()
+            tracker._current_episode_id = data.get("current_episode_id")
+            # 恢复 episodes
+            for qid, ep_data in data.get("episodes", {}).items():
+                outcome = None
+                if ep_data.get("outcome"):
+                    o = ep_data["outcome"]
+                    outcome = EpisodeOutcome(
+                        positions_emerged=o.get("positions_emerged", []),
+                        unresolved_tension=o.get("unresolved_tension", ""),
+                        coverage_quality=o.get("coverage_quality", "unknown"),
+                    )
+                tracker.episodes[qid] = QuestionEpisode(
+                    question_id=ep_data["question_id"],
+                    question=ep_data["question"],
+                    intent=ep_data.get("intent", ""),
+                    speech_ids=ep_data.get("speech_ids", []),
+                    start_round=ep_data.get("start_round", 0),
+                    end_round=ep_data.get("end_round", 0),
+                    outcome=outcome,
+                )
+            # 恢复 speech_mapping
+            for sid, mapping in data.get("speech_mapping", {}).items():
+                tracker.speech_mapping[sid] = (
+                    mapping["primary"],
+                    mapping.get("cross_refs", []),
+                )
+            return tracker
+        except Exception as e:
+            logger.warning(f"[EpisodeTracker] Failed to load from {path}: {e}")
+            return None

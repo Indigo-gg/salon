@@ -145,6 +145,11 @@ def build_plan_prompt(
     strategy_catalog: str,
     posture_library: str,
     language: str = "zh",
+    claim_graph_summary: str = "",
+    # 图谱驱动新增参数
+    topology: str = "",
+    focus_question: str = "",
+    pressure_text: str = "",
 ) -> list[dict[str, str]]:
     """构建 Phase 1（路线决策）prompt。
 
@@ -215,11 +220,24 @@ def build_plan_prompt(
 
     # ② 当前状况（决策依赖的核心信息）
     context_parts = []
-    if whiteboard:
-        context_parts.append(f"共享白板（讨论全景）：\n{whiteboard}")
-    if agent_memory:
-        context_parts.append(f"你的论证轨迹：\n{agent_memory}")
-    if current_question:
+
+    # 图谱驱动模式：拓扑图优先
+    if topology:
+        context_parts.append(f"=== 论点拓扑图（骨架）===\n{topology}")
+        if focus_question:
+            context_parts.append(f"本轮聚焦问题：{focus_question}")
+        if pressure_text:
+            context_parts.append(pressure_text)
+    else:
+        # 兼容模式：旧的白板+论证轨迹
+        if whiteboard:
+            context_parts.append(f"共享白板（讨论全景）：\n{whiteboard}")
+        if agent_memory:
+            context_parts.append(f"你的论证轨迹：\n{agent_memory}")
+        if claim_graph_summary:
+            context_parts.append(f"论点图谱（当前活跃主张）：\n{claim_graph_summary}")
+
+    if current_question and not focus_question:
         context_parts.append(f"战略家的本轮问题：{current_question}")
     if discussion_intent:
         context_parts.append(f"讨论意图：{discussion_intent}")
@@ -243,6 +261,7 @@ def build_plan_prompt(
         "rhetorical_intent: [deconstruct/invite/ground/bridge/unsettle/crystallize 选一]\n"
         "posture: [姿态ID，或留空]\n"
         "needs_search: [true/false]\n"
+        "target_claim_id: [你要回应的 Claim ID，或留空]\n"
         "reasoning: [一句话说明为什么选这个路线]"
     )
 
@@ -267,6 +286,10 @@ def build_speak_prompt(
     route_text: str = "",
     posture_instruction: str = "",
     phase_speech_type_guidance: str = "",
+    # 图谱驱动新增参数
+    topology: str = "",
+    focus_question: str = "",
+    pressure_text: str = "",
 ) -> list[dict[str, str]]:
     """构建 Phase 2（路线执行）prompt。
 
@@ -311,12 +334,22 @@ def build_speak_prompt(
     # --- user：核心问题 → 路线 → 参考 → 工具 → 思考 → GLUE ---
     parts = []
 
-    # ① 核心问题（最重要的约束）
-    if current_question:
+    # ① 图谱拓扑（骨架）+ 核心问题 + 压力注入
+    if topology:
+        parts.append(f"=== 论点拓扑图（骨架）===\n{topology}")
+        effective_question = focus_question or current_question
+        if effective_question:
+            parts.append(
+                f"【本轮聚焦问题】\n{effective_question}\n\n"
+                f"你的发言应围绕这个问题展开。"
+            )
+        if pressure_text:
+            parts.append(pressure_text)
+    elif current_question:
         parts.append(
             f"【本轮核心问题——你必须围绕这个问题发言】\n{current_question}\n\n"
             f"大背景话题：{topic}\n\n"
-            f"⚠️ 你的发言必须直接回应上面的【本轮核心问题】。"
+            f"你的发言必须直接回应上面的【本轮核心问题】。"
             f"不要偏离到其他话题，不要重复你之前说过的观点。"
         )
     else:

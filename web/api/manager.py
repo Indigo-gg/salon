@@ -183,6 +183,14 @@ class WebOrchestrator:
             self._load_agents()
             self._init_session()
             self._setup_strategy()
+            # 恢复 EpisodeTracker（setup 会创建新的，这里用磁盘数据覆盖）
+            if getattr(self, '_loaded_episode_tracker', None) and self._ctx:
+                self._ctx.episode_tracker = self._loaded_episode_tracker
+                logger.info(f"Restored EpisodeTracker: {len(self._loaded_episode_tracker.episodes)} episodes")
+            # 恢复 SchedulingState（setup 会创建新的，这里用磁盘数据覆盖）
+            if getattr(self, '_loaded_scheduling_state', None) and self._ctx:
+                self._ctx.scheduling_state = self._loaded_scheduling_state
+                logger.info(f"Restored SchedulingState: round={self._loaded_scheduling_state.current_round}")
             # 恢复轮次计数（从已持久化的消息中读取最后一轮的轮号）
             restored_round = self.memory.stream.round_count if self.memory else 0
             if restored_round > 0:
@@ -279,6 +287,13 @@ class WebOrchestrator:
         self.moderator = self._ctx.moderator
         self.scribe = self._ctx.scribe
 
+        # GMARA: 初始化 ClaimGraph（从磁盘恢复或新建）
+        from src.core.claim_graph import ClaimGraph
+        session_dir = self.session_manager.session_dir
+        claim_graph_path = session_dir / "claims.json"
+        self._ctx.claim_graph = ClaimGraph.load_from_file(str(claim_graph_path))
+        logger.info(f"ClaimGraph initialized: {len(self._ctx.claim_graph.claims)} claims loaded")
+
     def _load_checkpoint(self) -> None:
         """Load saved state from disk (for resume)."""
         session_dir = self.session_manager.session_dir
@@ -311,6 +326,17 @@ class WebOrchestrator:
                 logger.info(f"Restored whiteboard from legacy markdown {wb_md_path}")
             except Exception as e:
                 logger.warning(f"Failed to restore whiteboard markdown: {e}")
+
+        # 恢复 agent 论证栈
+        self.memory.load_agent_memories(session_dir)
+
+        # 恢复 EpisodeTracker（暂存，_setup_strategy 后恢复到 ctx）
+        from src.memory.stream import EpisodeTracker
+        self._loaded_episode_tracker = EpisodeTracker.load_from_file(str(session_dir / "episode_tracker.json"))
+
+        # 恢复 SchedulingState（暂存，_setup_strategy 后恢复到 ctx）
+        from src.core.scheduling_state import SchedulingState
+        self._loaded_scheduling_state = SchedulingState.load_from_file(str(session_dir / "scheduling_state.json"))
 
 
 
@@ -415,6 +441,21 @@ class WebOrchestrator:
                 self.memory.whiteboard.save_to_file(str(session_dir / "whiteboard.json"))
                 # Markdown 格式（用于人类阅读/UI）
                 self.memory.whiteboard.save_to_markdown(str(session_dir / "whiteboard.md"))
+
+                # GMARA: 保存 ClaimGraph
+                if self._ctx and self._ctx.claim_graph is not None:
+                    self._ctx.claim_graph.save_to_file(str(session_dir / "claims.json"))
+
+                # 保存 agent 论证栈
+                self.memory.save_agent_memories(session_dir)
+
+                # 保存 EpisodeTracker
+                if self._ctx and self._ctx.episode_tracker is not None:
+                    self._ctx.episode_tracker.save_to_file(str(session_dir / "episode_tracker.json"))
+
+                # 保存 SchedulingState
+                if self._ctx and self._ctx.scheduling_state is not None:
+                    self._ctx.scheduling_state.save_to_file(str(session_dir / "scheduling_state.json"))
 
             self._update_metadata()
             logger.info(f"Checkpoint saved for session {self.session_id}")
@@ -1333,6 +1374,25 @@ class WebOrchestrator:
                 session_ctrl.agenda_graph.save_to_file(str(session_dir / "agenda_graph.yaml"))
                 logger.info("[Manager] 议程图已保存")
 
+            # GMARA: 持久化 ClaimGraph
+            if self._ctx and self._ctx.claim_graph is not None:
+                self._ctx.claim_graph.save_to_file(str(session_dir / "claims.json"))
+                logger.info("[Manager] ClaimGraph 已保存")
+
+            # 持久化 agent 论证栈
+            self.memory.save_agent_memories(session_dir)
+            logger.info("[Manager] Agent memories 已保存")
+
+            # 持久化 EpisodeTracker
+            if self._ctx and self._ctx.episode_tracker is not None:
+                self._ctx.episode_tracker.save_to_file(str(session_dir / "episode_tracker.json"))
+                logger.info("[Manager] EpisodeTracker 已保存")
+
+            # 持久化 SchedulingState
+            if self._ctx and self._ctx.scheduling_state is not None:
+                self._ctx.scheduling_state.save_to_file(str(session_dir / "scheduling_state.json"))
+                logger.info("[Manager] SchedulingState 已保存")
+
         self.state = SessionState.FINISHED
         if self.session_manager:
             self.session_manager.finish()
@@ -1357,6 +1417,39 @@ class WebOrchestrator:
                 f"{summary['total_tokens']} tokens "
                 f"(prompt={summary['total_prompt_tokens']}, completion={summary['total_completion_tokens']})"
             )
+        # GMARA: 保存 ClaimGraph
+        if self._ctx and self._ctx.claim_graph is not None and self.session_manager:
+            try:
+                session_dir = self.session_manager.session_dir
+                if session_dir:
+                    self._ctx.claim_graph.save_to_file(str(session_dir / "claims.json"))
+                    logger.info("ClaimGraph saved in cleanup")
+            except Exception as e:
+                logger.warning(f"Failed to save ClaimGraph in cleanup: {e}")
+        # 保存 agent 论证栈
+        if self.memory and self.session_manager:
+            try:
+                session_dir = self.session_manager.session_dir
+                if session_dir:
+                    self.memory.save_agent_memories(session_dir)
+            except Exception as e:
+                logger.warning(f"Failed to save agent memories in cleanup: {e}")
+        # 保存 EpisodeTracker
+        if self._ctx and self._ctx.episode_tracker is not None and self.session_manager:
+            try:
+                session_dir = self.session_manager.session_dir
+                if session_dir:
+                    self._ctx.episode_tracker.save_to_file(str(session_dir / "episode_tracker.json"))
+            except Exception as e:
+                logger.warning(f"Failed to save EpisodeTracker in cleanup: {e}")
+        # 保存 SchedulingState
+        if self._ctx and self._ctx.scheduling_state is not None and self.session_manager:
+            try:
+                session_dir = self.session_manager.session_dir
+                if session_dir:
+                    self._ctx.scheduling_state.save_to_file(str(session_dir / "scheduling_state.json"))
+            except Exception as e:
+                logger.warning(f"Failed to save SchedulingState in cleanup: {e}")
         self._bg_executor.shutdown(wait=False)
         self.llm_client.close()
 

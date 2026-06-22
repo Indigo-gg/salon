@@ -101,6 +101,9 @@ class ModeContext:
     # 战略家（阶段 3 新增）
     strategist: object | None = None  # TopicStrategist（避免循环导入）
     last_strategy: object | None = None  # StrategyOutput
+
+    # GMARA 架构：论点图谱（旁观者模式）
+    claim_graph: object | None = None  # ClaimGraph（避免循环导入）
     _forced_callouts: set = field(default_factory=set)  # 被强制点名的 agent ID
 
     # 记录员分析结果（阶段 1 新增）

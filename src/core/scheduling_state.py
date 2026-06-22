@@ -464,3 +464,82 @@ class SchedulingState:
         decision.speakers = speakers
 
         return decision
+
+    def save_to_file(self, path: str) -> None:
+        """将 SchedulingState 保存为 JSON 文件。"""
+        import json
+        from pathlib import Path as _Path
+        data = {
+            # 配置
+            "novelty_low_threshold": self.novelty_low_threshold,
+            "repetition_topic_shift_speeches": self.repetition_topic_shift_speeches,
+            "repetition_exhausted_speeches": self.repetition_exhausted_speeches,
+            "recent_speak_window": self.recent_speak_window,
+            "closing_window_min": self.closing_window_min,
+            "closing_window_max": self.closing_window_max,
+            "anchor_soft_trigger": self.anchor_soft_trigger,
+            "anchor_medium_trigger": self.anchor_medium_trigger,
+            "anchor_hard_trigger": self.anchor_hard_trigger,
+            # 状态
+            "novelty_scores": self.novelty_scores,
+            "consecutive_high_repetition": self.consecutive_high_repetition,
+            "speeches_since_novel": self.speeches_since_novel,
+            "topic_shifts_count": self.topic_shifts_count,
+            "speak_history": [list(s) for s in self.speak_history],
+            "consecutive_silence": self.consecutive_silence,
+            "last_compass_check_round": self.last_compass_check_round,
+            "rounds_since_anchor": self.rounds_since_anchor,
+            "kl_history": self.kl_history,
+            "dimension_coverage_ratio": self.dimension_coverage_ratio,
+            "current_round": self.current_round,
+            "max_rounds": self.max_rounds,
+            "dyn_topic_shift": self.dyn_topic_shift,
+            "dyn_exhausted": self.dyn_exhausted,
+            "consecutive_same_question": self.consecutive_same_question,
+            "_last_question_hash": self._last_question_hash,
+        }
+        p = _Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load_from_file(cls, path: str) -> SchedulingState | None:
+        """从 JSON 文件加载 SchedulingState。返回 None 如果文件不存在或解析失败。"""
+        import json
+        from pathlib import Path as _Path
+        p = _Path(path)
+        if not p.exists():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            state = cls(
+                novelty_low_threshold=data.get("novelty_low_threshold", 0.2),
+                repetition_topic_shift_speeches=data.get("repetition_topic_shift_speeches", 12),
+                repetition_exhausted_speeches=data.get("repetition_exhausted_speeches", 20),
+                recent_speak_window=data.get("recent_speak_window", 3),
+                closing_window_min=data.get("closing_window_min", 2),
+                closing_window_max=data.get("closing_window_max", 5),
+                anchor_soft_trigger=data.get("anchor_soft_trigger", 6),
+                anchor_medium_trigger=data.get("anchor_medium_trigger", 10),
+                anchor_hard_trigger=data.get("anchor_hard_trigger", 15),
+            )
+            state.novelty_scores = data.get("novelty_scores", [])
+            state.consecutive_high_repetition = data.get("consecutive_high_repetition", 0)
+            state.speeches_since_novel = data.get("speeches_since_novel", 0)
+            state.topic_shifts_count = data.get("topic_shifts_count", 0)
+            state.speak_history = [set(s) for s in data.get("speak_history", [])]
+            state.consecutive_silence = data.get("consecutive_silence", {})
+            state.last_compass_check_round = data.get("last_compass_check_round", 0)
+            state.rounds_since_anchor = data.get("rounds_since_anchor", 0)
+            state.kl_history = data.get("kl_history", [])
+            state.dimension_coverage_ratio = data.get("dimension_coverage_ratio", 0.0)
+            state.current_round = data.get("current_round", 0)
+            state.max_rounds = data.get("max_rounds", 50)
+            state.dyn_topic_shift = data.get("dyn_topic_shift", 12)
+            state.dyn_exhausted = data.get("dyn_exhausted", 20)
+            state.consecutive_same_question = data.get("consecutive_same_question", 0)
+            state._last_question_hash = data.get("_last_question_hash", "")
+            return state
+        except Exception as e:
+            logger.warning(f"[SchedulingState] Failed to load from {path}: {e}")
+            return None

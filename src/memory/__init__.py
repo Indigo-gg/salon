@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
 import re
+from pathlib import Path
 
 from src.config import SalonConfig
 from src.memory.agent_memory import ArgumentStack
 from src.memory.stream import ConversationStream
 from src.memory.whiteboard import SharedWhiteboard
+
+logger = logging.getLogger(__name__)
 
 
 class MemorySystem:
@@ -14,6 +18,31 @@ class MemorySystem:
         self.whiteboard = SharedWhiteboard(config.memory.whiteboard, topic=topic)
         self.agent_memories: dict[str, ArgumentStack] = {}
         self.config = config
+
+    def save_agent_memories(self, session_dir: str | Path) -> None:
+        """将所有 agent 的论证栈保存到磁盘。"""
+        mem_dir = Path(session_dir) / "agent_memories"
+        for agent_id, stack in self.agent_memories.items():
+            try:
+                stack.save_to_file(str(mem_dir / f"{agent_id}.json"))
+            except Exception as e:
+                logger.warning(f"[MemorySystem] Failed to save memory for {agent_id}: {e}")
+
+    def load_agent_memories(self, session_dir: str | Path) -> int:
+        """从磁盘恢复所有 agent 的论证栈。返回成功加载的数量。"""
+        mem_dir = Path(session_dir) / "agent_memories"
+        if not mem_dir.exists():
+            return 0
+        loaded = 0
+        for f in mem_dir.glob("*.json"):
+            agent_id = f.stem
+            stack = ArgumentStack.load_from_file(str(f))
+            if stack:
+                self.agent_memories[agent_id] = stack
+                loaded += 1
+        if loaded:
+            logger.info(f"[MemorySystem] Restored {loaded} agent memories from disk")
+        return loaded
 
     def get_or_create_memory(self, agent_id: str) -> ArgumentStack:
         """获取指定 agent 的论证栈，不存在则创建。"""

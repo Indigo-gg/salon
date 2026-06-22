@@ -94,6 +94,11 @@ class Orchestrator:
             token_tracker=self.token_tracker,
         )
 
+        # GMARA: 初始化 Claim Graph（旁观者模式）
+        from src.core.claim_graph import ClaimGraph
+        claim_graph_path = self.session_manager.session_dir / "claims.json"
+        self._ctx.claim_graph = ClaimGraph.load_from_file(claim_graph_path)
+
         # 策略初始化（辩论模式需要额外配置）
         if mode == "debate":
             from src.core.modes import DebateConfig
@@ -186,9 +191,8 @@ class Orchestrator:
             # 策略执行一轮
             ctx.round_num = strategy.execute_round(ctx)
 
-            # 框架级后处理
+            # 框架级后处理（白板同步已由各模式策略在 execute_round 内部负责）
             self._maybe_summarize(ctx)
-            self._scribe_sync(ctx)
 
             # 每轮结束后保存 token 用量（防止崩溃丢失）
             self._save_token_usage()
@@ -405,46 +409,6 @@ class Orchestrator:
             if ctx.token_tracker:
                 ctx.token_tracker.clear_context()
 
-    def _scribe_sync(self, ctx: ModeContext) -> None:
-        """定期白板同步。"""
-        if not ctx.scribe:
-            return
-        wb_config = ctx.config.memory.whiteboard
-        round_num = ctx.round_num
-        interval_trigger = round_num > 0 and round_num % wb_config.auto_update_interval == 0
-        compression_trigger = (
-            wb_config.compression_threshold_chars > 0
-            and ctx.memory.whiteboard.total_chars() > wb_config.compression_threshold_chars
-        )
-        if interval_trigger or compression_trigger:
-            trigger_reason = "interval" if interval_trigger else "compression"
-            logger.info(f"[ScribeSync] 触发白板同步 (round {round_num}, 原因: {trigger_reason})")
-
-            scribe_ctx = ctx.context_manager.build_context(ctx.scribe, ctx.memory, round_num, context_type="scribe")
-            sync_result = ctx.scribe.sync_whiteboard(
-                scribe_ctx, ctx.llm,
-                whiteboard_chars=ctx.memory.whiteboard.total_chars(),
-                compression_threshold=wb_config.compression_threshold_chars,
-            )
-
-            if sync_result is None:
-                logger.warning(f"[ScribeSync] sync_whiteboard 返回 None (round {round_num})")
-                return
-
-            ops = sync_result.operations or []
-            logger.info(f"[ScribeSync] LLM 返回 {len(ops)} 个操作 (round {round_num})")
-            for i, op in enumerate(ops):
-                logger.info(f"  [{i}] {op.action} → {op.section}: {op.content[:80]}...")
-
-            if ops:
-                for op in ops:
-                    ctx.memory.whiteboard.update(
-                        section=op.section, action=op.action, content=op.content,
-                        round_num=round_num, added_by="scribe",
-                    )
-            else:
-                logger.info(f"[ScribeSync] 无操作需要应用 (round {round_num})")
-
     def _cmd_monitor(self, arg: str | None) -> None:
         """处理 /monitor 命令。"""
         ctx = self._ctx
@@ -599,6 +563,14 @@ class Orchestrator:
                 f"{summary['total_tokens']} tokens "
                 f"(prompt={summary['total_prompt_tokens']}, completion={summary['total_completion_tokens']})"
             )
+        # GMARA: 保存 Claim Graph
+        if self._ctx and self._ctx.claim_graph is not None:
+            try:
+                claim_graph_path = self.session_manager.session_dir / "claims.json"
+                self._ctx.claim_graph.save_to_file(claim_graph_path)
+                logger.info("ClaimGraph saved to %s", claim_graph_path)
+            except Exception as e:
+                logger.warning("Failed to save ClaimGraph: %s", e)
         self.llm_client.close()
 
     def _now_iso(self) -> str:
@@ -668,6 +640,41 @@ def _process_speech(ctx: ModeContext, agent: BaseAgent, output, round_num: int, 
     role_tag = {"moderator": "Mod", "participant": "Agent", "scribe": "Scribe", "strategist": "Strat"}.get(agent.role, "Agent")
     print(f"\n[Round {round_num}] [{role_tag}] {agent.name}:")
     print(f"  {output.speech}")
+
+    # GMARA: 旁观者模式——将发言记录到 Claim Graph（不改变讨论流程）
+    if ctx.claim_graph is not None:
+        try:
+            from src.core.claim_extractor import extract_claim_operation, build_claim_from_operation
+            from src.core.claim_validator import ClaimValidator
+            from src.core.epistemic_tagger import EpistemicTagger
+
+            op = extract_claim_operation(output, agent.agent_id, round_num)
+            claim = build_claim_from_operation(op, agent.agent_id, round_num)
+
+            # 校验（旁观者模式下只打标签，不阻断）
+            validator = ClaimValidator()
+            validation = validator.validate(op, ctx.claim_graph)
+            if validation.has_warnings:
+                validator.apply_to_claim(claim, validation)
+
+            # 认识论标记
+            tagger = EpistemicTagger()
+            tagger.tag(claim, ctx.claim_graph)
+
+            # 添加到图谱
+            ctx.claim_graph.add_claim(claim)
+
+            # 处理附带的 new_claims
+            for new_claim_detail in op.new_claims:
+                ctx.claim_graph.add_from_new_claim_detail(
+                    detail=new_claim_detail,
+                    author=agent.agent_id,
+                    round_num=round_num,
+                    responds_to=claim.id,
+                    operation=op.operation,
+                )
+        except Exception as e:
+            logger.debug("Claim Graph 旁观者记录失败（不影响讨论）: %s", e)
 
 
 def _now_iso() -> str:
