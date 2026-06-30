@@ -1,0 +1,52 @@
+# Salon 模式配置 — 论证博弈（整合图规划）
+mode: salon
+state_class: SalonState
+
+# 动作集
+actions:
+  - propose_thesis     # 提出明确立场
+  - rebuttal           # 反驳他人论点
+  - extend             # 在他人基础上推进
+  - concede            # 承认对方有理
+  - ignore             # 本轮不参与该话题
+  - idle               # 完全不发言
+
+# 硬性约束
+constraints:
+  - silence_rule       # 沉默 ≥3 轮强制提示
+
+# 投影（维护哪些状态视图）
+projections:
+  claim_graph: ClaimGraphProjection
+  agenda_graph: AgendaGraphProjection  # 新增：议程图
+  memory: MemoryProjection
+
+# 调度策略（使用图谱驱动调度）
+scheduler: graph_scheduler
+
+# 上下文提供器（按 priority 排序注入）
+context_providers:
+  - {provider: system_rule, priority: 0}     # 系统规则
+  - {provider: soul, priority: 10}           # Agent 人格
+  - {provider: topology, priority: 20}       # 论点拓扑（增强版）
+  - {provider: agenda, priority: 25}         # 议程状态（新增）
+  - {provider: pressure, priority: 30}       # 压力注入
+  - {provider: memory, priority: 40}         # 记忆摘要
+
+# 终止条件
+termination:
+  min_rounds: 10
+  max_rounds: 50
+  novelty_threshold: 0.2
+  coverage_threshold: 0.8  # 新增：覆盖度阈值
+
+# 议程图配置（新增）
+agenda:
+  # 探索策略：breadth（广度优先）/ depth（深度优先）/ adaptive（自适应）
+  exploration_strategy: adaptive
+  # 动态节点上限
+  max_dynamic_nodes: 5
+  # 议程阶段定义（可选，也可从文件加载）
+  stages: []
+  # 议程节点定义（可选，也可从文件加载）
+  nodes: []

@@ -1,0 +1,11 @@
+# Creative 模式配置 — 占位，待实现
+mode: creative
+status: placeholder
+
+actions: [propose_element, modify_element, approve, reject, connect, idle]
+constraints: []
+projections: {}
+scheduler: contribution_scheduler
+context_providers: []
+termination:
+  completeness_threshold: 0.8

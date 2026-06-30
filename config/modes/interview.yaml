@@ -1,0 +1,11 @@
+# Interview 模式配置 — 占位，待实现
+mode: interview
+status: placeholder
+
+actions: [ask, answer, redirect, summarize, idle]
+constraints: []
+projections: {}
+scheduler: round_robin_scheduler
+context_providers: []
+termination:
+  max_rounds: 30

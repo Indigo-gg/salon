@@ -1,0 +1,11 @@
+# Debate 模式配置 — 占位，待实现
+mode: debate
+status: placeholder
+
+actions: [state_argument, cross_examine, rebuttal, summarize, idle]
+constraints: []
+projections: {}
+scheduler: phase_scheduler
+context_providers: []
+termination:
+  max_rounds: 40

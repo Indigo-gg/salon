@@ -77,6 +77,8 @@ def main() -> None:
                         help="Number of participants (auto-select from pool, 3-5)")
     parser.add_argument("--mode", type=str, default="salon", choices=["salon", "interview"],
                         help="Discussion mode: salon (multi-agent) or interview (host mode)")
+    parser.add_argument("--use-edas", action="store_true",
+                        help="Use EDAS architecture (Event-Driven Agent System). Only supports salon mode.")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -84,14 +86,21 @@ def main() -> None:
 
     agent_ids = build_agent_ids(args, config)
 
-    orchestrator = Orchestrator(config)
+    if args.use_edas:
+        # EDAS 路径
+        from src.edas.bridge import EdasOrchestratorBridge
+        bridge = EdasOrchestratorBridge(config)
+        bridge.run(args.topic, agent_ids, mode=args.mode, use_edas=True)
+    else:
+        # 旧路径
+        orchestrator = Orchestrator(config)
 
-    # Start input reader in background thread
-    reader_thread = threading.Thread(target=input_reader, args=(orchestrator,), daemon=True)
-    reader_thread.start()
+        # Start input reader in background thread
+        reader_thread = threading.Thread(target=input_reader, args=(orchestrator,), daemon=True)
+        reader_thread.start()
 
-    try:
-        orchestrator.run(args.topic, agent_ids, mode=args.mode)
+        try:
+            orchestrator.run(args.topic, agent_ids, mode=args.mode)
     except KeyboardInterrupt:
         print("\nGoodbye!")
         sys.exit(0)

@@ -1,0 +1,11 @@
+# Murder Mystery 模式配置 — 占位，待实现
+mode: murder_mystery
+status: placeholder
+
+actions: [speak, whisper, search_room, show_evidence, hide_evidence, move_to, accuse, idle]
+constraints: []
+projections: {}
+scheduler: suspicion_scheduler
+context_providers: []
+termination:
+  trigger: vote
